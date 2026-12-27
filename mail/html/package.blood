@@ -2,9 +2,9 @@
 Package {
     name: "mail.html"
     version: "0.1.0"
-    caps: []
+    caps: [.Clock]
     deps: [
-        Dep { name: "mail", caps: [] }
+        Dep { name: "mail", caps: [.Clock] }
         Dep { name: "html", source: .Blood, caps: [] }
     ]
 }

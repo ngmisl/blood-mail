@@ -4,7 +4,7 @@ Package {
     version: "0.1.0"
     caps: [.Clock, .Fs, .Net, .Random]
     deps: [
-        Dep { name: "mail" }
+        Dep { name: "mail", caps: [.Clock] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
     ]
