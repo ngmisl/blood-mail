@@ -30,8 +30,8 @@ provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), ma
 For HTML and the in-memory mailer:
 
 ```sh
-blood pkg add github:simciudev/blood-mail --branch=main --path=mail
-blood pkg add github:simciudev/blood-mail --branch=main --path=mail/html --name=mail.html
+blood pkg add github:simciudev/blood-mail --tag=v0.1.0 --path=mail --caps=.Clock
+blood pkg add github:simciudev/blood-mail --tag=v0.1.0 --path=mail/html --name=mail.html --caps=.Clock
 ```
 
 Sending needs the network, and Blood wants that approved by hand. This `package.blood` has everything:
@@ -44,20 +44,22 @@ Package {
     deps: [
         Dep {
             name: "mail"
-            source: .Git { url: "https://github.com/simciudev/blood-mail.git", rev: "13167216d3d16fb54cb236607ee35cff67c763d6", path: "mail" }
+            source: .Git { url: "https://github.com/simciudev/blood-mail.git", tag: "v0.1.0", path: "mail" }
+            caps: [.Clock]
         }
         Dep {
             name: "mail.html"
-            source: .Git { url: "https://github.com/simciudev/blood-mail.git", rev: "13167216d3d16fb54cb236607ee35cff67c763d6", path: "mail/html" }
+            source: .Git { url: "https://github.com/simciudev/blood-mail.git", tag: "v0.1.0", path: "mail/html" }
+            caps: [.Clock]
         }
         Dep {
             name: "mail.smtp"
-            source: .Git { url: "https://github.com/simciudev/blood-mail.git", rev: "13167216d3d16fb54cb236607ee35cff67c763d6", path: "mail/smtp" }
+            source: .Git { url: "https://github.com/simciudev/blood-mail.git", tag: "v0.1.0", path: "mail/smtp" }
             caps: [.Clock, .Fs, .Net, .Random]
         }
         Dep {
             name: "mail.api"
-            source: .Git { url: "https://github.com/simciudev/blood-mail.git", rev: "13167216d3d16fb54cb236607ee35cff67c763d6", path: "mail/api" }
+            source: .Git { url: "https://github.com/simciudev/blood-mail.git", tag: "v0.1.0", path: "mail/api" }
             caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
         }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
@@ -140,6 +142,10 @@ Add `mail.Mailer.Retry(mail.RetryPolicy {})`, `mail.api.Backup(provider)` or `ma
 ## Tests
 
 `mail.Mailer.Memory` keeps messages instead of sending them, and `mail.Outbox.sent()` returns them. `mail.Mailer.Redirect(inbox)` sends everything to one address, for staging.
+
+## For coding agents
+
+[skills/blood-mail/SKILL.md](skills/blood-mail/SKILL.md) teaches an agent to install, use and test this library. Copy the `skills/blood-mail` folder to where your agent keeps skills, such as `.claude/skills/` in your project.
 
 ## License
 
