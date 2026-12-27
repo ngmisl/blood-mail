@@ -4,10 +4,24 @@
 
 Email for [Blood](https://github.com/anomalyco/blood). Write a message once, then send it through any of 11 providers or your own SMTP server.
 
-[Providers](#providers) · [Quick start](#quick-start) · [HTML](#html) · [SMTP](#smtp) · [Errors](#errors) · [Testing](#testing) · [For agents](#for-coding-agents)
+[For agents](#for-agents) · [Providers](#providers) · [Quick start](#quick-start) · [HTML](#html) · [SMTP](#smtp) · [Errors](#errors) · [Testing](#testing)
 
 > [!WARNING]
 > Blood is pre-alpha and its TLS code is unaudited. Do not use this for mail that matters yet.
+
+## For agents
+
+Teach your coding agent to install, use and test blood-mail:
+
+```sh
+npx skills add simciudev/blood-mail
+```
+
+It works with Claude Code, Codex and other agents. Without Node.js, paste this to your agent:
+
+```text
+Read https://raw.githubusercontent.com/simciudev/blood-mail/main/skills/blood-mail/SKILL.md and use it to add email to this project.
+```
 
 ## Providers
 
@@ -228,10 +242,6 @@ Package {
 - **`with_idempotency_key`:** only has an effect at Resend.
 
 </details>
-
-## For coding agents
-
-[skills/blood-mail/SKILL.md](skills/blood-mail/SKILL.md) teaches an agent to install, use and test this library. Copy the `skills/blood-mail` folder to where your agent keeps skills, such as `.claude/skills/`.
 
 ## License
 
