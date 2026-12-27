@@ -52,7 +52,7 @@ Package {
     ]
 ```
 
-**Both**: use the `package.blood` in the [README](https://github.com/simciudev/blood-mail#install). Blood takes one grant per target, so `tls` and `tls.io` are granted once, through `mail.smtp`.
+**Both**: use the `package.blood` in the [README](https://github.com/simciudev/blood-mail#other-setups). Blood takes one grant per target, so `tls` and `tls.io` are granted once, through `mail.smtp`.
 
 ## Write a message
 
