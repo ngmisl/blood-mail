@@ -1,40 +1,40 @@
+![blood-mail: a flying envelope sealed with a drop of blood](assets/banner.png)
+
 # blood-mail
 
-Send email from [Blood](https://github.com/anomalyco/blood). Write a message once, then send it through your own SMTP server or any of 11 providers.
+Email for [Blood](https://github.com/anomalyco/blood). Write a message once, then send it through any of 11 providers or your own SMTP server.
 
-> Blood is pre-alpha and its TLS code has not been audited. Try this library out, but do not depend on it for mail that matters yet.
+[Providers](#providers) · [Quick start](#quick-start) · [HTML](#html) · [SMTP](#smtp) · [Errors](#errors) · [Testing](#testing) · [For agents](#for-coding-agents)
 
-```blood
-let body = mail.html.page([
-    mail.html.heading("Welcome, $name"),
-    mail.html.text("Your account is ready."),
-    mail.html.button("Confirm address", url),
-], preview: "Confirm your address")?
+> [!WARNING]
+> Blood is pre-alpha and its TLS code is unaudited. Do not use this for mail that matters yet.
 
-let message = mail.Message.new("Acme <hi@acme.com>", "ana@example.com", "Welcome").with_body(body)
-let receipt = mail.Mailer.send(message)?
-```
+## Providers
 
-Code that sends only `needs { mail.Mailer }`. What does the sending is chosen once, in `main`:
+| Provider | Set up with | Send later | Tags | Inline images |
+|---|---|:-:|:-:|:-:|
+| [Amazon SES](https://aws.amazon.com/ses/) | `mail.api.ses(region, key_id, secret)` | no | 50 | yes |
+| [Brevo](https://www.brevo.com) | `mail.api.brevo(key)` | yes | any | no |
+| [MailerSend](https://www.mailersend.com) | `mail.api.mailersend(token)` | yes | 5 | yes |
+| [Mailjet](https://www.mailjet.com) | `mail.api.mailjet(key, secret)` | no | 1 | yes |
+| [MailPace](https://mailpace.com) | `mail.api.mailpace(token)` | no | any | yes |
+| [Mailtrap](https://mailtrap.io) | `mail.api.mailtrap(token)` | no | 1 | yes |
+| [Postmark](https://postmarkapp.com) | `mail.api.postmark(token)` | no | 1 | yes |
+| [Resend](https://resend.com) | `mail.api.resend(key)` | yes | any | yes |
+| [SendGrid](https://sendgrid.com) | `mail.api.sendgrid(key)` | yes | 10 | yes |
+| [SMTP2GO](https://www.smtp2go.com) | `mail.api.smtp2go(key)` | yes | no | yes |
+| [ZeptoMail](https://www.zoho.com/zeptomail/) | `mail.api.zeptomail(token)` | no | no | yes |
+| Any SMTP server | `mail.smtp.server(host)` | no | no | yes |
 
-```blood
-provide { mail.smtp.Smtp(mail.smtp.server("smtp.example.com").with_login(user, password)) } { app()? }
+All of them send HTML, plain text, attachments, cc, bcc and reply-to. If a message uses something its provider lacks, it fails with a clear error. Nothing is dropped silently.
 
-provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), mail.api.Api(mail.api.resend(key)) } { app()? }
-```
+So far only Resend has been tested with a real account. SMTP is tested with a local server, and the other providers with simulated answers.
 
-[examples/main.blood](examples/main.blood) is a whole program.
+**Does not work:** Mailgun, and Postmark over SMTP. Blood only speaks TLS 1.3, and these servers did not accept it when checked in December 2026.
 
-## Install
+## Quick start
 
-For HTML and the in-memory mailer:
-
-```sh
-blood pkg add github:simciudev/blood-mail --tag=v0.1.0 --path=mail --caps=.Clock
-blood pkg add github:simciudev/blood-mail --tag=v0.1.0 --path=mail/html --name=mail.html --caps=.Clock
-```
-
-Sending needs the network, and Blood wants that approved by hand. This `package.blood` has everything:
+**1. Add the packages.** This `package.blood` is for the providers above. For SMTP, see [other setups](#other-setups).
 
 ```blood
 Package {
@@ -42,26 +42,168 @@ Package {
     entry: "app.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
-        Dep {
-            name: "mail"
-            source: .Git { url: "https://github.com/simciudev/blood-mail.git", tag: "v0.1.0", path: "mail" }
-            caps: [.Clock]
+        Dep { name: "mail", source: .Git { url: "https://github.com/simciudev/blood-mail.git", tag: "v0.1.0", path: "mail" }, caps: [.Clock] }
+        Dep { name: "mail.html", source: .Git { url: "https://github.com/simciudev/blood-mail.git", tag: "v0.1.0", path: "mail/html" }, caps: [.Clock] }
+        Dep { name: "mail.api", source: .Git { url: "https://github.com/simciudev/blood-mail.git", tag: "v0.1.0", path: "mail/api" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    // Blood asks you to approve network and file access by hand.
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}
+```
+
+**2. Send a message.** Put this in `main.blood`:
+
+```blood
+namespace app
+
+fn send_welcome(name: str, to: str) -> mail.Receipt needs { mail.Mailer } fails { mail.Error } {
+    let body = mail.html.page([
+        mail.html.heading("Welcome, $name"),
+        mail.html.text("Your account is ready."),
+        mail.html.button("Open Acme", "https://acme.com"),
+    ], preview: "Your account is ready")?
+
+    mail.Mailer.send(mail.Message.new("Acme <hi@acme.com>", to, "Welcome").with_body(body))?
+}
+
+pub fn main() fails { mail.Error, NotFound, std.sys.IoError } {
+    provide { std.sys.Host } {
+        let provider = mail.api.resend(std.os.env("RESEND_API_KEY")?)
+
+        provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), mail.api.Api(provider) } {
+            let receipt = send_welcome("Ana", "ana@example.com")?
+            std.sys.Stdio.write_out("sent: ${receipt.id}\n")?
         }
-        Dep {
-            name: "mail.html"
-            source: .Git { url: "https://github.com/simciudev/blood-mail.git", tag: "v0.1.0", path: "mail/html" }
-            caps: [.Clock]
-        }
-        Dep {
-            name: "mail.smtp"
-            source: .Git { url: "https://github.com/simciudev/blood-mail.git", tag: "v0.1.0", path: "mail/smtp" }
-            caps: [.Clock, .Fs, .Net, .Random]
-        }
-        Dep {
-            name: "mail.api"
-            source: .Git { url: "https://github.com/simciudev/blood-mail.git", tag: "v0.1.0", path: "mail/api" }
-            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
-        }
+    }
+}
+```
+
+**3. Run it.** Use a sender address your provider has verified.
+
+```sh
+blood pkg lock
+RESEND_API_KEY=re_... blood run
+```
+
+To change provider, change the one line that starts with `let provider`. `send_welcome` stays the same.
+
+## HTML
+
+`mail.html.page` turns blocks into an email that works on phones and in dark mode, with a plain text version.
+
+| Block | Shows |
+|---|---|
+| `heading(text)`, `text(text)`, `note(text)` | A title, a paragraph, small print |
+| `button(label, url)`, `link(label, url)` | A button, a link |
+| `image(src, alt, width)` | A picture |
+| `list(items)` | A bulleted list |
+| `code(text)` | A large one-time code |
+| `divider()` | A line |
+| `raw(html)`, `embed(body)` | Your own HTML, a filled template |
+
+Change colors, font and width with `page([...], theme: mail.html.Theme { button: "#b00d1a" })`.
+
+**Your own HTML with fields:**
+
+```blood
+let t = mail.html.Template.parse("<h1>Invoice {{number}}</h1>")?
+let body = t.fill([("number", "42")])?
+```
+
+`{{number}}` is escaped, so it is safe for text from users. `{{{number}}}` goes in as it is, so only use it for HTML you trust.
+
+## SMTP
+
+```blood
+let config = mail.smtp.server("smtp.example.com").with_login(user, password)
+
+provide { mail.smtp.Smtp(config) } { send_welcome("Ana", "ana@example.com")? }
+```
+
+| Option | What it does |
+|---|---|
+| none | TLS on port 465 |
+| `.with_starttls()` | STARTTLS on port 587. Stops if the server does not offer it |
+| `.with_port(port)` | Another port |
+| `.with_ca_pem(pem)` | Trusts a private certificate authority |
+| `.with_plain(port)` | No TLS. Only sends a password to a server on this machine |
+| `.check_login()` | Tests the settings without sending |
+
+If the server refuses one recipient, nobody gets the message.
+
+## Errors
+
+| Error | Was it sent? | What to do |
+|---|---|---|
+| `Invalid` | No | Fix the message |
+| `Rejected` | No | Check the key, the sender's domain and the recipient |
+| `Unavailable` | No | Try again later |
+| `Unknown` | Maybe | Check the provider's dashboard before sending again |
+
+Two layers handle failures for you. Add them after the first one in `provide`:
+
+- `mail.Mailer.Retry(mail.RetryPolicy {})` tries again after `Unavailable`.
+- `mail.api.Backup(provider)` or `mail.smtp.Backup(config)` sends through a second service after `Unavailable` or `Rejected`.
+
+Neither sends again after `Unknown`, so nobody gets the same email twice.
+
+## Testing
+
+`Memory` keeps messages instead of sending them:
+
+```blood
+test "sends a welcome" {
+    provide { mail.Mailer.Memory } {
+        let _ = send_welcome("Ana", "ana@example.com")?
+        assert mail.Outbox.sent()[0].subject == "Welcome"
+    }
+}
+```
+
+On a staging server, add `mail.Mailer.Redirect("team@acme.com")` last, and every message goes to that inbox.
+
+## Other setups
+
+<details>
+<summary><b>SMTP only</b></summary>
+
+```blood
+Package {
+    name: "app"
+    entry: "app.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Random, .Stdio]
+    deps: [
+        Dep { name: "mail", source: .Git { url: "https://github.com/simciudev/blood-mail.git", tag: "v0.1.0", path: "mail" }, caps: [.Clock] }
+        Dep { name: "mail.html", source: .Git { url: "https://github.com/simciudev/blood-mail.git", tag: "v0.1.0", path: "mail/html" }, caps: [.Clock] }
+        Dep { name: "mail.smtp", source: .Git { url: "https://github.com/simciudev/blood-mail.git", tag: "v0.1.0", path: "mail/smtp" }, caps: [.Clock, .Fs, .Net, .Random] }
+    ]
+    grants: [
+        Grant { via: ["mail.smtp", "tls"], caps: [.Fs] }
+        Grant { via: ["mail.smtp", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}
+```
+
+</details>
+
+<details>
+<summary><b>Providers and SMTP together</b></summary>
+
+```blood
+Package {
+    name: "app"
+    entry: "app.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "mail", source: .Git { url: "https://github.com/simciudev/blood-mail.git", tag: "v0.1.0", path: "mail" }, caps: [.Clock] }
+        Dep { name: "mail.html", source: .Git { url: "https://github.com/simciudev/blood-mail.git", tag: "v0.1.0", path: "mail/html" }, caps: [.Clock] }
+        Dep { name: "mail.smtp", source: .Git { url: "https://github.com/simciudev/blood-mail.git", tag: "v0.1.0", path: "mail/smtp" }, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "mail.api", source: .Git { url: "https://github.com/simciudev/blood-mail.git", tag: "v0.1.0", path: "mail/api" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     grants: [
@@ -72,80 +214,24 @@ Package {
 }
 ```
 
-Then run `blood pkg lock`.
+[examples/main.blood](examples/main.blood) is a program that uses both.
 
-## Packages
+</details>
 
-| Package | What it has |
-|---|---|
-| `mail` | `Message`, `Mailer`, checks, MIME, `Memory`, `Retry`, `Redirect` |
-| `mail.html` | HTML blocks and templates |
-| `mail.api` | Providers over HTTPS |
-| `mail.smtp` | SMTP |
+<details>
+<summary><b>Provider details: regions, headers, reply-to</b></summary>
 
-## HTML
+- **Regions:** add `.with_base_url(url)`. SendGrid EU is `https://api.eu.sendgrid.com`, ZeptoMail EU is `https://api.zeptomail.eu`, and Mailtrap's bulk mail is `https://bulk.api.mailtrap.io`. Newer ZeptoMail docs use `https://cpaas.zoho.com`.
+- **Temporary AWS credentials:** add `.with_session_token(token)`.
+- **Custom headers:** every provider except MailPace.
+- **More than one reply-to address:** Amazon SES, Postmark, Resend, ZeptoMail and SMTP.
+- **`with_idempotency_key`:** only has an effect at Resend.
 
-`mail.html.page` turns blocks into HTML with a dark mode, and a plain text version. The blocks are `heading`, `text`, `note`, `button`, `link`, `image`, `list`, `code` (for one-time codes), `divider`, `raw` (your own HTML) and `embed` (a filled template). Colors, font and width are in `Theme`.
-
-For your own HTML with fields, use a template:
-
-```blood
-let t = mail.html.Template.parse("<h1>Invoice {{number}}</h1>")?
-let body = t.fill([("number", "42")])?
-```
-
-`{{name}}` is escaped. `{{{name}}}` goes in as it is, so never give it text from a user.
-
-## Providers
-
-| `mail.api.` | Reply-to | Headers | Tags | `send_at` | Inline images |
-|---|---|---|---|---|---|
-| `brevo` | 1 | yes | any | yes | no |
-| `mailersend` | 1 | yes | 5 | yes | yes |
-| `mailjet` | 1 | yes | 1 | no | yes |
-| `mailpace` | 1 | no | any | no | yes |
-| `mailtrap` | 1 | yes | 1 | no | yes |
-| `postmark` | any | yes | 1 | no | yes |
-| `resend` | any | yes | any | yes | yes |
-| `sendgrid` | 1 | yes | 10 | yes | yes |
-| `ses` | any | yes | 50 | no | yes |
-| `smtp2go` | 1 | yes | 0 | yes | yes |
-| `zeptomail` | any | yes | 0 | no | yes |
-
-A message that uses something its provider lacks fails with `Invalid`. Nothing is dropped silently. `idempotency_key` only has an effect at Resend.
-
-Regions and sandboxes: `.with_base_url(..)`. ZeptoMail's newer docs name another address, `https://cpaas.zoho.com`; set it this way if your account uses it.
-
-## SMTP
-
-- `server(host)` uses TLS on port 465. `.with_starttls()` uses port 587, and stops if the server does not offer TLS.
-- `.with_plain(port)` has no TLS. A password is then only sent to this machine.
-- `.with_ca_pem(pem)` trusts a private certificate authority.
-- `.check_login()` tests the settings without sending.
-- Each message uses its own connection. If one recipient is refused, nobody gets the message.
-
-**Blood only speaks TLS 1.3.** Servers limited to TLS 1.2 fail. On 27 December 2026 that included Mailgun (API and SMTP) and Postmark's SMTP server. Postmark's API works.
-
-## Errors
-
-Add `mail.Mailer.Retry(mail.RetryPolicy {})`, `mail.api.Backup(provider)` or `mail.smtp.Backup(config)` after a mailer in the same `provide` to handle a failed send:
-
-| Error | Was it sent? | `Retry` | `Backup` |
-|---|---|---|---|
-| `Invalid` | no, the message is wrong | stops | stops |
-| `Rejected` | no | stops | sends |
-| `Unavailable` | no | tries again | sends |
-| `Unknown` | maybe | stops | stops |
-
-`Unknown` means the connection broke after the message went out. The library never sends again by itself then, because the person could get it twice.
-
-## Tests
-
-`mail.Mailer.Memory` keeps messages instead of sending them, and `mail.Outbox.sent()` returns them. `mail.Mailer.Redirect(inbox)` sends everything to one address, for staging.
+</details>
 
 ## For coding agents
 
-[skills/blood-mail/SKILL.md](skills/blood-mail/SKILL.md) teaches an agent to install, use and test this library. Copy the `skills/blood-mail` folder to where your agent keeps skills, such as `.claude/skills/` in your project.
+[skills/blood-mail/SKILL.md](skills/blood-mail/SKILL.md) teaches an agent to install, use and test this library. Copy the `skills/blood-mail` folder to where your agent keeps skills, such as `.claude/skills/`.
 
 ## License
 
