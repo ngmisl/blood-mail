@@ -25,6 +25,53 @@ provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), ma
 
 [examples/main.blood](examples/main.blood) is a whole program.
 
+## Install
+
+For HTML and the in-memory mailer:
+
+```sh
+blood pkg add github:simciudev/blood-mail --branch=main --path=mail
+blood pkg add github:simciudev/blood-mail --branch=main --path=mail/html --name=mail.html
+```
+
+Sending needs the network, and Blood wants that approved by hand. This `package.blood` has everything:
+
+```blood
+Package {
+    name: "app"
+    entry: "app.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep {
+            name: "mail"
+            source: .Git { url: "https://github.com/simciudev/blood-mail.git", rev: "13167216d3d16fb54cb236607ee35cff67c763d6", path: "mail" }
+        }
+        Dep {
+            name: "mail.html"
+            source: .Git { url: "https://github.com/simciudev/blood-mail.git", rev: "13167216d3d16fb54cb236607ee35cff67c763d6", path: "mail/html" }
+        }
+        Dep {
+            name: "mail.smtp"
+            source: .Git { url: "https://github.com/simciudev/blood-mail.git", rev: "13167216d3d16fb54cb236607ee35cff67c763d6", path: "mail/smtp" }
+            caps: [.Clock, .Fs, .Net, .Random]
+        }
+        Dep {
+            name: "mail.api"
+            source: .Git { url: "https://github.com/simciudev/blood-mail.git", rev: "13167216d3d16fb54cb236607ee35cff67c763d6", path: "mail/api" }
+            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+        }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    grants: [
+        Grant { via: ["mail.smtp", "tls"], caps: [.Fs] }
+        Grant { via: ["mail.smtp", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+    ]
+}
+```
+
+Then run `blood pkg lock`.
+
 ## Packages
 
 | Package | What it has |
