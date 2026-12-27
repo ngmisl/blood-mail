@@ -1,0 +1,169 @@
+/// HTML for email, from ready-made blocks or your own templates.
+namespace mail.html
+
+/// One part of an email. Everything but `Raw` is escaped.
+@derive(Eq, Show)
+pub enum Block {
+    Heading { text: str }
+    Text { text: str }
+    /// Smaller and grey, for what matters less.
+    Note { text: str }
+    Button { label: str, url: str }
+    Link { label: str, url: str }
+    Image { src: str, alt: str, width: u32 }
+    List { items: Vec<str> }
+    /// A code to copy, such as a login code.
+    Code { text: str }
+    Divider
+    /// Your own HTML, **not escaped**, and its plain-text version.
+    Raw { html: str, text: str }
+}
+
+pub fn heading(text: str) -> Block { .Heading(text.clone()) }
+
+/// A paragraph. A line break in `text` stays a line break.
+pub fn text(text: str) -> Block { .Text(text.clone()) }
+
+pub fn note(text: str) -> Block { .Note(text.clone()) }
+
+/// `url` is `https:`, `http:`, `mailto:` or `tel:`.
+pub fn button(label: str, url: str) -> Block { .Button { label: label.clone(), url: url.clone() } }
+
+pub fn link(label: str, url: str) -> Block { .Link { label: label.clone(), url: url.clone() } }
+
+/// `src` is `https:`, `http:` or `cid:` and the content id of an inline attachment. Describe the
+/// picture in `alt`, or leave it empty for one that only decorates.
+pub fn image(src: str, alt: str, width: u32) -> Block { .Image { src: src.clone(), alt: alt.clone(), width } }
+
+pub fn list(items: [str]) -> Block { .List([i.clone() for i in items]) }
+
+pub fn code(text: str) -> Block { .Code(text.clone()) }
+
+pub fn divider() -> Block { .Divider }
+
+/// Your own HTML between the blocks. It is **not escaped**: never put in what a person typed,
+/// use a `Template` for that.
+pub fn raw(html: str) -> Block { .Raw { html: html.clone(), text: to_text(html) } }
+
+/// A filled `Template` between the blocks. It should be a fragment, not a whole page.
+pub fn embed(body: mail.Body) -> Block { .Raw { html: body.html.clone(), text: body.text.clone() } }
+
+@derive(Eq, Show)
+pub struct PageOptions {
+    /// The line an inbox shows after the subject.
+    pub preview: str = ""
+    pub theme: Theme = Theme {}
+}
+
+/// A whole email from `blocks`: simple HTML that needs little from a mail app, and plain text.
+///
+/// Options go after the blocks: `page([...], preview: "Your receipt")`.
+pub fn page(blocks: Vec<Block>, options: PageOptions = PageOptions {}) -> mail.Body fails { mail.Error } {
+    let theme = options.theme
+    let preview = options.preview
+    check_theme(theme)?
+    if blocks.is_empty() { fail bad("html", "has no blocks") }
+    for b in blocks { check_block(b)? }
+
+    let out: str = "<!DOCTYPE html>\n<html lang=\"${theme.lang}\">\n<head>\n"
+    out.push("<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n")
+    out.push("<meta name=\"color-scheme\" content=\"light dark\">\n<meta name=\"supported-color-schemes\" content=\"light dark\">\n")
+    out.push(dark_style(theme))
+    out.push("</head>\n<body class=\"m-page\" style=\"margin:0;padding:0;background:${theme.background};\">\n")
+    if !preview.is_empty() {
+        out.push("<div style=\"display:none;max-height:0;overflow:hidden;\">${html.escape_text(preview)}</div>\n")
+    }
+    out.push("<table role=\"presentation\" class=\"m-page\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" style=\"table-layout:fixed;background:${theme.background};\">\n")
+    out.push("<tr><td align=\"center\" style=\"padding:32px 20px;\">\n")
+    out.push("<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" style=\"table-layout:fixed;max-width:${theme.width}px;\">\n")
+    let words: Vec<str> = []
+    for i in 0..blocks.len() {
+        let space: u32 = if i + 1 == blocks.len() { 0 } else { space_after(blocks[i]) }
+        // Breaking long words keeps a phone from zooming out, and the color is for raw HTML.
+        out.push("<tr><td align=\"left\" class=\"m-text\" style=\"padding:0 0 ${space}px;font-family:${theme.font};font-size:16px;line-height:25px;color:${theme.text};overflow-wrap:break-word;word-break:break-word;\">")
+        out.push(block_html(blocks[i], theme))
+        out.push("</td></tr>\n")
+        words.push(block_text(blocks[i]))
+    }
+    out.push("</table>\n</td></tr>\n</table>\n</body>\n</html>\n")
+    mail.Body { html: out, text: std.text.join(words, "\n\n") }
+}
+
+priv fn space_after(b: Block) -> u32 {
+    match b {
+        .Heading(_) => 12
+        .Button { .. } | .Image { .. } | .Code(_) | .Divider => 24
+        _ => 16
+    }
+}
+
+priv fn check_block(b: Block) fails { mail.Error } {
+    match b {
+        .Button { url, .. } | .Link { url, .. } => {
+            if !is_link(url) { fail bad("html", "has a link that is not https:, http:, mailto: or tel:") }
+        }
+        .Image { src, width, .. } => {
+            if !is_picture(src) { fail bad("html", "has a picture that is not https:, http: or cid:") }
+            if width == 0 { fail bad("html", "has a picture with no width") }
+        }
+        _ => ()
+    }
+}
+
+/// Mail apps have no page to resolve a relative link against, so only whole ones pass.
+priv fn is_link(url: str) -> bool {
+    has_scheme(url, "https://") || has_scheme(url, "http://") || has_scheme(url, "mailto:") || has_scheme(url, "tel:")
+}
+
+priv fn is_picture(url: str) -> bool {
+    has_scheme(url, "https://") || has_scheme(url, "http://") || has_scheme(url, "cid:")
+}
+
+priv fn has_scheme(url: str, scheme: str) -> bool {
+    if url.len() <= scheme.len() { return false }
+    for i in 0..scheme.len() {
+        if std.text.ascii_lower(url.byte(i)) != scheme.byte(i) { return false }
+    }
+    for i in 0..url.len() {
+        if url.byte(i) <= ' ' || url.byte(i) == 127 { return false }
+    }
+    true
+}
+
+priv fn block_html(b: Block, t: Theme) -> str {
+    match b {
+        .Heading(s) => "<h1 class=\"m-text\" style=\"margin:0;font-size:22px;line-height:30px;font-weight:500;color:${t.text};\">${lines(s)}</h1>"
+        .Text(s) => "<p class=\"m-text\" style=\"margin:0;font-size:16px;line-height:25px;color:${t.text};\">${lines(s)}</p>"
+        .Note(s) => "<p class=\"m-muted\" style=\"margin:0;font-size:13px;line-height:20px;color:${t.muted};\">${lines(s)}</p>"
+        .Button { label, url } => "<table role=\"presentation\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\"><tr><td class=\"m-button\" bgcolor=\"${t.button}\" style=\"border-radius:10px;background:${t.button};\"><a class=\"m-button\" href=\"${html.escape_attr(url)}\" style=\"display:inline-block;padding:12px 20px;font-size:16px;line-height:20px;font-weight:500;color:${t.button_text};text-decoration:none;border-radius:10px;\">${html.escape_text(label)}</a></td></tr></table>"
+        .Link { label, url } => "<a class=\"m-text\" href=\"${html.escape_attr(url)}\" style=\"font-size:16px;line-height:25px;color:${t.text};text-decoration:underline;\">${html.escape_text(label)}</a>"
+        .Image { src, alt, width } => "<img src=\"${html.escape_attr(src)}\" alt=\"${html.escape_attr(alt)}\" width=\"$width\" style=\"display:block;width:100%;max-width:${width}px;height:auto;border:0;\">"
+        .List(items) => {
+            let out: str = "<ul class=\"m-text\" style=\"margin:0;padding:0 0 0 20px;font-size:16px;line-height:25px;color:${t.text};\">"
+            for item in items { out.push("<li>${lines(item)}</li>") }
+            out.push("</ul>")
+            out
+        }
+        .Code(s) => "<p class=\"m-text m-surface\" style=\"margin:0;padding:16px 20px;background:${t.surface};border-radius:10px;font-family:Menlo, Consolas, monospace;font-size:24px;line-height:32px;color:${t.text};\">${lines(s)}</p>"
+        .Divider => "<hr class=\"m-border\" style=\"margin:0;border:0;border-top:1px solid ${t.border};\">"
+        .Raw { html, .. } => html.clone()
+    }
+}
+
+priv fn block_text(b: Block) -> str {
+    match b {
+        .Heading(s) | .Text(s) | .Note(s) | .Code(s) => s.clone()
+        .Button { label, url } | .Link { label, url } => "$label: $url"
+        .Image { alt, .. } => if alt.is_empty() { "" } else { "[$alt]" }
+        .List(items) => std.text.join(["- $i" for i in items], "\n")
+        .Divider => "---"
+        .Raw { text, .. } => text.clone()
+    }
+}
+
+/// Escaped, with line breaks kept.
+priv fn lines(s: str) -> str { html.escape_text(s).replace("\r\n", "\n").replace("\n", "<br>") }
+
+priv fn dark_style(t: Theme) -> str {
+    "<style>\n:root{color-scheme:light dark;}\n@media (prefers-color-scheme:dark){\n.m-page{background:${t.dark_background}!important;}\n.m-text{color:${t.dark_text}!important;}\n.m-muted{color:${t.dark_muted}!important;}\n.m-surface{background:${t.dark_surface}!important;}\n.m-border{border-top-color:${t.dark_border}!important;}\n.m-button{background:${t.dark_button}!important;color:${t.dark_button_text}!important;}\n}\n</style>\n"
+}

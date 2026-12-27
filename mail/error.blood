@@ -1,0 +1,25 @@
+namespace mail
+
+/// Why a message was not sent, sorted by what the caller can do about it.
+///
+/// `detail` can quote the provider, which can quote an address: treat it as private in logs.
+@derive(Eq, Show)
+pub enum Error {
+    /// The message cannot be sent as written, or not by this provider. Nothing was sent.
+    Invalid { field: str, reason: str }
+    /// The provider refused it for good: a wrong key, an unverified domain, a blocked recipient.
+    /// Nothing was sent. `status` is the HTTP or SMTP status, or 0.
+    Rejected { status: u16, detail: str }
+    /// It was not sent, and trying again may work. `retry_after_ms` is 0 when nobody said.
+    Unavailable { detail: str, retry_after_ms: u64 }
+    /// The answer was lost, so the message **may have been sent**. Sending again can deliver it
+    /// twice.
+    Unknown { detail: str }
+}
+
+/// The message certainly did not go out, so another provider may take it.
+pub fn Error.not_sent(e: Error) -> bool { !(e is .Unknown(_)) }
+
+priv fn invalid(field: str, reason: str) -> Error {
+    Error.Invalid { field: field.clone(), reason: reason.clone() }
+}

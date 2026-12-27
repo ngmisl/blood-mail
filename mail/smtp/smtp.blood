@@ -1,0 +1,149 @@
+namespace mail.smtp
+
+/// Sends each message to an SMTP server, over a connection of its own.
+///
+/// If the server refuses one recipient, the message goes to nobody. The receipt's `id` is the
+/// `Message-ID`.
+pub layer Smtp(config: Config): mail.Mailer
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    fn send(message: mail.Message) -> mail.Receipt fails { mail.Error } { deliver(config, message)? }
+}
+
+/// Sends to an SMTP server what the mailer before it certainly did not send:
+///
+///     provide { mail.api.Api(resend(key)), mail.smtp.Backup(config) } { .. }
+///
+/// After `Unknown` it does nothing, because the message may be on its way already.
+pub layer Backup(config: Config): mail.Mailer
+    needs { mail.Mailer, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    fn send(message: mail.Message) -> mail.Receipt fails { mail.Error } {
+        check(message)?
+        match (try mail.Mailer.send(message)) {
+            .Ok(receipt) => receipt
+            .Err(e) => {
+                if e is .Invalid { .. } || !e.not_sent() { fail e }
+                deliver(config, message)?
+            }
+        }
+    }
+}
+
+/// Connects, logs in and leaves without sending: a wrong password shows when the program starts,
+/// not at the first message.
+pub fn Config.check_login(c: Config)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { mail.Error } {
+    let _ = converse(c, .None)?
+}
+
+/// Refuses what SMTP cannot carry.
+priv fn check(m: mail.Message) fails { mail.Error } {
+    mail.check(m)?
+    if !m.tags.is_empty() { fail mail.Error.Invalid { field: "tags", reason: "cannot be sent by SMTP" } }
+    if m.send_at.is_some() { fail mail.Error.Invalid { field: "send_at", reason: "cannot be done by SMTP" } }
+}
+
+priv fn deliver(c: Config, m: mail.Message) -> mail.Receipt
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { mail.Error } {
+    check(m)?
+    let bytes = std.sys.Random.bytes(16) ?? fail unavailable(c, broken("the system gave no random bytes"))
+    let unique = std.enc.hex_str(bytes.view_of())
+    let data = mail.encode(m, unique, std.sys.Clock.wall())?
+    let _ = converse(c, .Some(Envelope { from: m.from.email.clone(), to: m.recipients(), data }))?
+    mail.Receipt { provider: "smtp", id: mail.message_id(m, unique) }
+}
+
+priv fn unavailable(c: Config, b: Broken) -> mail.Error {
+    let detail = "no connection to ${c.host}:${c.port}: ${b.reason}"
+    if b.for_good { .Rejected { status: 0, detail } } else { .Unavailable { detail, retry_after_ms: 0 } }
+}
+
+priv fn converse(c: Config, move envelope: Option<Envelope>) -> str
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { mail.Error } {
+    check_config(c)?
+    // Read first, so that the server does not wait while the certificates load.
+    let roots = trust(c)?
+    let t = talk(c, move envelope)
+    let deadline = std.u64.saturating_add(std.sys.Clock.now(), std.u64.saturating_mul(c.timeout_ms, 1_000_000))
+    let link = try { connect(c.host, c.port, deadline)? } catch { e => fail unavailable(c, e) }
+    if c.security == Security.Tls {
+        link = try { upgrade(move link, c.host, roots.clone())? } catch { e => fail unavailable(c, e) }
+    }
+    let buffer = std.bytes.Bytes.new()
+    loop (now: Link = link) {
+        let (on, done) = turn(move now, mut t, mut buffer, c)
+        match done {
+            .Err(e) => {
+                quit(move on)
+                fail e
+            }
+            .Ok(.Done(words)) => {
+                quit(move on)
+                break words
+            }
+            .Ok(.Upgrade) => {
+                if !buffer.is_empty() {
+                    // Bytes sent before TLS but read after it could be anybody's.
+                    close_link(move on)
+                    fail refused("${c.host} sent data ahead of the switch to TLS")
+                }
+                let safe = try { upgrade(move on, c.host, roots.clone())? } catch { e => fail unavailable(c, e) }
+                let (ready, sent) = send_all(move safe, secured(mut t).view_of())
+                match sent {
+                    .Ok(_) => continue(ready)
+                    .Err(e) => {
+                        close_link(move ready)
+                        fail unavailable(c, e)
+                    }
+                }
+            }
+            .Ok(.Send(_)) => continue(on)
+        }
+    }
+}
+
+/// Says goodbye and leaves. The outcome is known already, so nothing here can change it.
+priv fn quit(move link: Link) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let (on, _) = send_all(move link, b"QUIT\r\n")
+    close_link(move on)
+}
+
+/// Reads one reply and does what follows from it. The connection comes back.
+priv fn turn(move link: Link, mut t: Talk, mut buffer: std.bytes.Bytes, c: Config) -> (Link, Result<Step, mail.Error>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop (now: Link = link) {
+        match (try take_reply(mut buffer)) {
+            .Err(e) => break (now, .Err(if may_be_sent(t) { lost(c, t, broken("its answer made no sense")) } else { e }))
+            .Ok(.Some(reply)) => match (try next(mut t, reply)) {
+                .Err(e) => break (now, .Err(e))
+                .Ok(.Send(bytes)) => {
+                    let (on, sent) = send_all(move now, bytes.view_of())
+                    match sent {
+                        .Ok(_) => break (on, .Ok(.Send(bytes)))
+                        .Err(e) => break (on, .Err(lost(c, t, e)))
+                    }
+                }
+                .Ok(step) => break (now, .Ok(step))
+            }
+            .Ok(.None) => {
+                let (on, got) = receive(move now, mut buffer)
+                match got {
+                    .Ok(_) => continue(on)
+                    .Err(e) => break (on, .Err(lost(c, t, e)))
+                }
+            }
+        }
+    }
+}
+
+priv fn lost(c: Config, t: Talk, b: Broken) -> mail.Error {
+    if may_be_sent(t) { return .Unknown("${c.host} never confirmed the message: ${b.reason}") }
+    unavailable(c, b)
+}
+
+priv fn trust(c: Config) -> tls.TrustStore needs { std.sys.TlsRoots } fails { mail.Error } {
+    if c.security == Security.Plain { return tls.TrustStore.new() }
+    if c.ca_pem.is_empty() {
+        return tls.TrustStore.system() ?? fail refused("the system's certificates could not be read")
+    }
+    tls.TrustStore.from_pem(std.bytes.of_str(c.ca_pem).view_of()) ?? fail refused("ca_pem has no certificate that can be read")
+}

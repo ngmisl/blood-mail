@@ -1,0 +1,98 @@
+namespace mail
+
+/// Headers a message sets through its own fields, or that belong to the transport.
+priv const RESERVED: [str; 15] = [
+    "from",
+    "to",
+    "cc",
+    "bcc",
+    "reply-to",
+    "subject",
+    "date",
+    "message-id",
+    "sender",
+    "return-path",
+    "received",
+    "mime-version",
+    "content-type",
+    "content-transfer-encoding",
+    "content-disposition",
+]
+
+/// Refuses what no mailer may send. Every layer runs it first. Above all it stops header
+/// injection: a line break in a name or a subject could add recipients.
+pub fn check(m: Message) fails { Error } {
+    check_address(m.from, "from")?
+    if m.to.is_empty() { fail invalid("to", "has no recipient") }
+    check_addresses(m.to, "to")?
+    check_addresses(m.cc, "cc")?
+    check_addresses(m.bcc, "bcc")?
+    check_addresses(m.reply_to, "reply_to")?
+    if m.subject.trim().is_empty() { fail invalid("subject", "is empty") }
+    if has_control(m.subject) { fail invalid("subject", "has a line break or a control character") }
+    if m.text.is_empty() && m.html.is_empty() { fail invalid("text", "is empty, and so is html") }
+    for h in m.headers { check_header(h)? }
+    for t in m.tags {
+        if t.name.is_empty() || has_control(t.name) || has_control(t.value) {
+            fail invalid("tags", "has an empty name or a control character")
+        }
+    }
+    if has_control(m.idempotency_key) || m.idempotency_key.len() > 256 {
+        fail invalid("idempotency_key", "has a control character or is longer than 256")
+    }
+    for a in m.attachments { check_attachment(a)? }
+}
+
+priv fn check_addresses(list: Vec<Address>, field: str) fails { Error } {
+    for a in list { check_address(a, field)? }
+}
+
+priv fn check_address(a: Address, field: str) fails { Error } {
+    if email_problem(a.email) is .Some(reason) { fail invalid(field, reason) }
+    if has_control(a.name) { fail invalid(field, "has a control character in the name") }
+}
+
+priv fn check_header(h: Header) fails { Error } {
+    if h.name.is_empty() { fail invalid("headers", "has an empty name") }
+    for i in 0..h.name.len() {
+        let c = h.name.byte(i)
+        let fits = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+        if !fits { fail invalid("headers", "has a name with something other than letters, digits, - and _") }
+    }
+    let name = h.name.lower()
+    for reserved in RESERVED {
+        if name == reserved { fail invalid("headers", "sets ${h.name}, which the message sets itself") }
+    }
+    if has_control(h.value) { fail invalid("headers", "has a line break or a control character in ${h.name}") }
+}
+
+priv fn check_attachment(a: Attachment) fails { Error } {
+    if a.name.is_empty() || has_control(a.name) || a.name.contains("/") || a.name.contains("\\") {
+        fail invalid("attachments", "has a file name that is empty or has a slash or a control character")
+    }
+    let slashes: u64 = 0
+    for i in 0..a.content_type.len() {
+        let c = a.content_type.byte(i)
+        if c <= ' ' || c > 126 || c == ';' || c == ',' || c == '"' || c == '<' || c == '>' {
+            fail invalid("attachments", "has a content type that is not type/subtype")
+        }
+        if c == '/' { slashes += 1 }
+    }
+    if slashes != 1 || a.content_type.starts_with("/") || a.content_type.ends_with("/") {
+        fail invalid("attachments", "has a content type that is not type/subtype")
+    }
+    for i in 0..a.content_id.len() {
+        let c = a.content_id.byte(i)
+        if c <= ' ' || c > 126 || c == '<' || c == '>' || c == '"' {
+            fail invalid("attachments", "has a content id with a space, a quote or <>")
+        }
+    }
+}
+
+priv fn has_control(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < ' ' || c == 127 { return true }
+    }
+    false
+}

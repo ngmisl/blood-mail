@@ -1,0 +1,164 @@
+namespace mail.html
+
+/// The plain-text version of `source`: line breaks where blocks end, `- ` before list items, and
+/// each link's address after its words.
+pub fn to_text(source: str) -> str {
+    let out: str = ""
+    let href: str = ""
+    let label_from: u64 = 0
+    let i: u64 = 0
+    while i < source.len() {
+        if source.byte(i) != '<' {
+            let next = source.find_from("<", i) ?? source.len()
+            let words = html.decode_entities(source[i..next].clone())
+            push_words(mut out, words)
+            i = next
+            continue
+        }
+        if source[i..source.len()].starts_with("<!--") {
+            i = end_after(source, "-->", i)
+            continue
+        }
+        let end = tag_end(source, i)
+        let inside = source[i + 1..end].clone()
+        i = std.num.min<u64>(end + 1, source.len())
+        let name = tag_name(inside)
+        if name == "style" || name == "script" || name == "title" || name == "head" {
+            i = after_closing(source, name, i)
+        } else if name == "a" {
+            href = attribute(inside, "href")
+            label_from = out.len()
+        } else if name == "/a" {
+            if !href.is_empty() && out[label_from..out.len()].trim() != href.trim() { out.push(" ($href)") }
+            href = ""
+        } else if name == "img" {
+            let alt = attribute(inside, "alt")
+            if !alt.is_empty() { push_words(mut out, "[$alt]") }
+        } else if name == "li" {
+            end_line(mut out, 1)
+            out.push("- ")
+        } else if name == "br" {
+            trim_spaces(mut out)
+            out.push("\n")
+        } else if name == "p" || name == "/p" || is_heading(name) || name == "table" || name == "/table" || name == "/ul" || name == "/ol" {
+            end_line(mut out, 2)
+        } else if name == "div" || name == "/div" || name == "tr" || name == "/tr" || name == "ul" || name == "ol" || name == "/li" || name == "hr" {
+            end_line(mut out, 1)
+        } else if name == "/td" || name == "/th" {
+            push_words(mut out, " ")
+        }
+    }
+    out.trim()
+}
+
+priv fn is_heading(name: str) -> bool {
+    let n = if name.starts_with("/") { name[1..name.len()].clone() } else { name.clone() }
+    n.len() == 2 && n.byte(0) == 'h' && n.byte(1) >= '1' && n.byte(1) <= '6'
+}
+
+/// Appends `words` with every run of spaces and line breaks as one space.
+priv fn push_words(mut out: str, words: str) {
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < words.len() {
+        let c = words.byte(i)
+        if c == ' ' || c == '\n' || c == '\r' || c == '\t' {
+            out.push(words[from..i])
+            if !out.is_empty() && !out.ends_with(" ") && !out.ends_with("\n") { out.push(" ") }
+            i += 1
+            from = i
+        } else {
+            i += 1
+        }
+    }
+    out.push(words[from..words.len()])
+}
+
+/// Makes `out` end in at least `count` line breaks, unless nothing was written yet.
+priv fn end_line(mut out: str, count: u64) {
+    trim_spaces(mut out)
+    if out.is_empty() { return }
+    let have: u64 = if out.ends_with("\n\n") { 2 } else if out.ends_with("\n") { 1 } else { 0 }
+    for _ in have..std.num.max<u64>(count, have) { out.push("\n") }
+}
+
+priv fn trim_spaces(mut out: str) {
+    let n = out.len()
+    while n > 0 && out.byte(n - 1) == ' ' { n -= 1 }
+    if n < out.len() { out = out[0..n].clone() }
+}
+
+priv fn end_after(source: str, mark: str, from: u64) -> u64 {
+    match (try source.find_from(mark, from)) {
+        .Ok(at) => at + mark.len()
+        .Err(_) => source.len()
+    }
+}
+
+/// Where the tag that opens at `from` has its `>`, which a quoted value may hide.
+priv fn tag_end(source: str, from: u64) -> u64 {
+    let quote: u8 = 0
+    for i in from..source.len() {
+        let c = source.byte(i)
+        if quote != 0 {
+            if c == quote { quote = 0 }
+        } else if c == '"' || c == '\'' {
+            quote = c
+        } else if c == '>' {
+            return i
+        }
+    }
+    source.len()
+}
+
+/// `a` for `A HREF=...`, `/a` for `/a`.
+priv fn tag_name(inside: str) -> str {
+    let n: u64 = 0
+    while n < inside.len() {
+        let c = inside.byte(n)
+        if !(std.text.is_ascii_alnum(c) || (n == 0 && c == '/')) { break }
+        n += 1
+    }
+    inside[0..n].lower()
+}
+
+priv fn after_closing(source: str, name: str, from: u64) -> u64 {
+    match (try std.text.find_fold_from(source, "</$name", from)) {
+        .Ok(at) => std.num.min<u64>(tag_end(source, at) + 1, source.len())
+        .Err(_) => source.len()
+    }
+}
+
+/// The decoded value of `name` in a tag, or nothing.
+priv fn attribute(inside: str, name: str) -> str {
+    let i: u64 = tag_name(inside).len()
+    while i < inside.len() {
+        while i < inside.len() && (is_space(inside.byte(i)) || inside.byte(i) == '/') { i += 1 }
+        let start = i
+        while i < inside.len() && !is_space(inside.byte(i)) && inside.byte(i) != '=' && inside.byte(i) != '/' { i += 1 }
+        let found = std.text.eq_ignore_ascii_case(inside[start..i], name)
+        while i < inside.len() && is_space(inside.byte(i)) { i += 1 }
+        let value: str = ""
+        if i < inside.len() && inside.byte(i) == '=' {
+            i += 1
+            while i < inside.len() && is_space(inside.byte(i)) { i += 1 }
+            if i < inside.len() && (inside.byte(i) == '"' || inside.byte(i) == '\'') {
+                let quote = inside.byte(i)
+                i += 1
+                let from = i
+                while i < inside.len() && inside.byte(i) != quote { i += 1 }
+                value = inside[from..i].clone()
+                i += 1
+            } else {
+                let from = i
+                while i < inside.len() && !is_space(inside.byte(i)) { i += 1 }
+                value = inside[from..i].clone()
+            }
+        }
+        if found { return html.decode_entities_in(value, .Attribute) }
+        if i == start { i += 1 }
+    }
+    ""
+}
+
+priv fn is_space(c: u8) -> bool { c == ' ' || c == '\n' || c == '\r' || c == '\t' }

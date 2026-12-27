@@ -1,0 +1,13 @@
+/// Sends a welcome message. See `main.blood` for the settings it reads.
+Package {
+    name: "examples"
+    entry: "examples.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "mail", caps: [.Clock] }
+        Dep { name: "mail.html" }
+        Dep { name: "mail.api", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "mail.smtp", caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

@@ -1,0 +1,122 @@
+namespace mail.smtp
+
+fn envelope(to: Vec<str>) -> Envelope {
+    Envelope { from: "hi@acme.com", to: to.clone(), data: b"Subject: Hi\r\n\r\nHello\r\n" }
+}
+
+/// Talks to a server that gives `replies` in order, and tells what we sent.
+/// `[TLS]` stands for the switch, `[OK ..]` for success and `[NO ..]` for an error.
+fn script(c: Config, move e: Option<Envelope>, replies: Vec<str>) -> Vec<str> {
+    let t = talk(c, move e)
+    let said: Vec<str> = []
+    for text in replies {
+        let buffer = std.bytes.Bytes.new()
+        buffer.push_bytes(std.bytes.of_str(text))
+        match (try take_reply(mut buffer)) {
+            .Ok(.Some(reply)) => match (try next(mut t, reply)) {
+                .Ok(.Send(bytes)) => said.push((std.text.from_utf8(bytes) ?? "?").replace("\r\n", "|"))
+                .Ok(.Upgrade) => {
+                    said.push("[TLS]")
+                    said.push((std.text.from_utf8(secured(mut t)) ?? "?").replace("\r\n", "|"))
+                }
+                .Ok(.Done(words)) => said.push("[OK $words]")
+                .Err(.Rejected { status, .. }) => said.push("[NO rejected $status]")
+                .Err(.Unavailable { .. }) => said.push("[NO unavailable]")
+                .Err(_) => said.push("[NO other]")
+            }
+            .Ok(.None) => said.push("[more]")
+            .Err(_) => said.push("[odd]")
+        }
+    }
+    said
+}
+
+test "sends over TLS with a login" {
+    let c = server("mx.acme.com").with_login("ana", "pass")
+    let said = script(c, .Some(envelope(["a@b.co", "c@d.co"])), [
+        "220 hi\r\n", "250-mx\r\n250-SIZE 1000\r\n250 AUTH LOGIN PLAIN\r\n", "235 ok\r\n", "250 ok\r\n", "250 ok\r\n", "251 moved\r\n", "354 go\r\n", "250 queued 7\r\n"])
+    assert said == ["EHLO [127.0.0.1]|", "AUTH PLAIN AGFuYQBwYXNz|", "MAIL FROM:<hi@acme.com>|", "RCPT TO:<a@b.co>|", "RCPT TO:<c@d.co>|", "DATA|", "Subject: Hi||Hello|.|", "[OK queued 7]"]
+}
+
+test "logs in in two steps when that is all there is" {
+    let c = server("mx.acme.com").with_login("ana", "pass")
+    let said = script(c, .None, ["220 hi\r\n", "250-mx\r\n250 AUTH LOGIN\r\n", "334 VXNlcm5hbWU6\r\n", "334 UGFzc3dvcmQ6\r\n", "235 ok\r\n"])
+    assert said == ["EHLO [127.0.0.1]|", "AUTH LOGIN|", "YW5h|", "cGFzcw==|", "[OK ]"]
+}
+
+test "says nothing private before STARTTLS" {
+    let c = server("mx.acme.com").with_login("ana", "pass").with_starttls()
+    let said = script(c, .None, ["220 hi\r\n", "250-mx\r\n250-AUTH PLAIN\r\n250 STARTTLS\r\n", "220 go\r\n", "250-mx\r\n250 AUTH PLAIN\r\n"])
+    assert said == ["EHLO [127.0.0.1]|", "STARTTLS|", "[TLS]", "EHLO [127.0.0.1]|", "AUTH PLAIN AGFuYQBwYXNz|"]
+}
+
+test "gives up when STARTTLS is missing" {
+    let c = server("mx.acme.com").with_login("ana", "pass").with_starttls()
+    assert script(c, .None, ["220 hi\r\n", "250-mx\r\n250 AUTH PLAIN\r\n"]) == ["EHLO [127.0.0.1]|", "[NO rejected 0]"]
+}
+
+test "forgets what the server offered before TLS" {
+    let c = server("mx.acme.com").with_login("ana", "pass").with_starttls()
+    let said = script(c, .None, ["220 hi\r\n", "250-mx\r\n250-AUTH PLAIN\r\n250 STARTTLS\r\n", "220 go\r\n", "250 mx\r\n"])
+    assert said[4] == "[NO rejected 0]"
+}
+
+test "one refused recipient stops the message" {
+    let c = server("mx.acme.com")
+    let said = script(c, .Some(envelope(["a@b.co", "c@d.co"])), ["220 hi\r\n", "250 mx\r\n", "250 ok\r\n", "250 ok\r\n", "550 nobody\r\n"])
+    assert said[4] == "[NO rejected 550]"
+    let later = script(c, .Some(envelope(["a@b.co"])), ["220 hi\r\n", "250 mx\r\n", "250 ok\r\n", "451 later\r\n"])
+    assert later[3] == "[NO unavailable]"
+}
+
+test "knows when a message is too big" {
+    let said = script(server("mx.acme.com"), .Some(envelope(["a@b.co"])), ["220 hi\r\n", "250-mx\r\n250 SIZE 10\r\n"])
+    assert said[1] == "[NO rejected 552]"
+}
+
+test "the message may be out only after DATA" {
+    let c = server("mx.acme.com")
+    let t = talk(c, .Some(envelope(["a@b.co"])))
+    for code in [220u16, 250, 250, 250] {
+        let _ = next(mut t, Reply { code, lines: ["ok"] })?
+        assert !may_be_sent(t)
+        assert lost(c, t, broken("x")) is .Unavailable { .. }
+    }
+    let _ = next(mut t, Reply { code: 354, lines: ["go"] })?
+    assert may_be_sent(t)
+    assert lost(c, t, broken("x")) is .Unknown { .. }
+}
+
+test "waits for a whole reply" {
+    let buffer = std.bytes.Bytes.new()
+    for part in ["25", "0-mx\r\n250 A", "UTH\r"] {
+        buffer.push_bytes(std.bytes.of_str(part))
+        assert take_reply(mut buffer)? is .None
+    }
+    buffer.push_bytes(b"\n220 next")
+    assert take_reply(mut buffer)? == .Some(Reply { code: 250, lines: ["mx", "AUTH"] })
+    assert buffer.len() == 8
+}
+
+test "refuses what is not SMTP" {
+    for text in ["hello there\r\n", "25\r\n", "999 x\r\n", "250x\r\n", "\r\n"] {
+        let buffer = std.bytes.Bytes.new()
+        buffer.push_bytes(std.bytes.of_str(text))
+        assert (try take_reply(mut buffer)) is .Err(.Unavailable { .. })
+    }
+}
+
+test "a password needs TLS or this machine" {
+    let away = server("mx.acme.com").with_login("a", "b").with_plain(25)
+    assert (try check_config(away)) is .Err(.Rejected { .. })
+    assert (try check_config(server("127.0.0.1").with_login("a", "b").with_plain(1025))) is .Ok(_)
+    assert (try check_config(server("127.evil.com").with_login("a", "b").with_plain(25))) is .Err(.Rejected { .. })
+    assert (try check_config(server("mx.acme.com\r\n"))) is .Err(.Rejected { .. })
+    assert !"$away".contains("\"b\"")
+}
+
+test "refuses what SMTP cannot do" {
+    let m = mail.Message.new("a@b.co", "c@d.co", "Hi").with_text("x")
+    assert (try check(m)) is .Ok(_)
+    assert (try check(m.with_tag("a", "b"))) is .Err(.Invalid { .. })
+}

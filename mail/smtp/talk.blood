@@ -1,0 +1,230 @@
+/// The conversation of RFC 5321, without any I/O: each reply goes in, and what to do next comes out.
+namespace mail.smtp
+
+/// A whole reply. `text` is its last line, and `lines` has the text of each.
+@derive(Eq, Show)
+priv struct Reply {
+    code: u16
+    lines: Vec<str>
+}
+
+priv const MAX_REPLY: u64 = 65_536
+
+/// Takes one whole reply off the front of `buffer`, or nothing when more must arrive.
+priv fn take_reply(mut buffer: std.bytes.Bytes) -> Option<Reply> fails { mail.Error } {
+    let bytes = buffer.view_of().to_vec()
+    let lines: Vec<str> = []
+    let from: u64 = 0
+    while true {
+        let end = std.bytes.find(bytes.view_of(), from, bytes.len(), "\n")
+        if end >= bytes.len() {
+            if bytes.len() > MAX_REPLY { fail odd() }
+            return .None
+        }
+        let stop: u64 = if end > from && bytes[end - 1] == '\r' { end - 1 } else { end }
+        // Servers may answer in any encoding, so bytes that are not ASCII become `?`.
+        let line: str = ""
+        for i in from..stop {
+            let c = bytes[i]
+            line.push(if c >= ' ' && c < 127 { std.text.from_utf8([c]) ?? "?" } else { "?" })
+        }
+        if line.len() < 3 || (line.len() > 3 && line.byte(3) != ' ' && line.byte(3) != '-') { fail odd() }
+        let code = std.num.parse_u64(line[0..3]) ?? fail odd()
+        if code < 200 || code > 599 { fail odd() }
+        lines.push(if line.len() > 4 { line[4..line.len()].clone() } else { "" })
+        from = end + 1
+        if line.len() == 3 || line.byte(3) == ' ' {
+            buffer.clear()
+            buffer.push_bytes(bytes[from..bytes.len()])
+            return .Some(Reply { code: code.to_u16(), lines })
+        }
+    }
+    .None
+}
+
+priv fn odd() -> mail.Error { .Unavailable { detail: "the server does not speak SMTP", retry_after_ms: 0 } }
+
+/// What to deliver. `data` comes from `mail.encode`.
+priv struct Envelope {
+    from: str
+    to: Vec<str>
+    data: Vec<u8>
+}
+
+@derive(Copy, Eq, Show)
+priv enum Stage {
+    Greeting
+    Hello
+    StartTls
+    /// Waiting for the answer to a whole login.
+    Login
+    /// `AUTH LOGIN` asks for the name, then the password.
+    LoginName
+    LoginPassword
+    From
+    To { sent: u64 }
+    Data
+    /// The message went out. Until the answer comes, nobody knows if it was taken.
+    Answer
+}
+
+@derive(Eq, Show)
+priv enum Step {
+    Send { bytes: Vec<u8> }
+    /// Switch to TLS, then call `Talk.secured`.
+    Upgrade
+    /// Finished, with the server's last words.
+    Done { words: str }
+}
+
+priv struct Talk {
+    stage: Stage = .Greeting
+    secure: bool
+    security: Security
+    hello: str
+    user: str
+    password: std.Redacted<str>
+    /// `None` only logs in, to test a configuration.
+    envelope: Option<Envelope>
+    offers: Vec<str> = []
+}
+
+priv fn talk(c: Config, move envelope: Option<Envelope>) -> Talk {
+    Talk {
+        secure: c.security == Security.Tls,
+        security: c.security,
+        hello: c.hello.clone(),
+        user: c.user.clone(),
+        password: std.Redacted.new(c.password.expose().to_owned()),
+        envelope,
+    }
+}
+
+/// From here on a broken connection means the message may have been taken.
+priv fn may_be_sent(t: Talk) -> bool { t.stage == Stage.Answer }
+
+priv fn command(line: str) -> Step { .Send(std.bytes.of_str("$line\r\n")) }
+
+/// After the switch to TLS everything the server said before is forgotten, and asked again.
+priv fn secured(mut t: Talk) -> Vec<u8> {
+    t.secure = true
+    t.offers = []
+    t.stage = .Hello
+    std.bytes.of_str("EHLO ${t.hello}\r\n")
+}
+
+priv fn next(mut t: Talk, r: Reply) -> Step fails { mail.Error } {
+    match t.stage {
+        .Greeting => {
+            expect(r, 220, "greeting")?
+            t.stage = .Hello
+            command("EHLO ${t.hello}")
+        }
+        .Hello => {
+            expect(r, 250, "EHLO")?
+            // The first line is the server's name.
+            t.offers = [r.lines[i].upper() for i in 1..r.lines.len()]
+            if t.security == Security.StartTls && !t.secure {
+                if !t.offers.contains("STARTTLS") { fail refused("the server does not offer STARTTLS") }
+                t.stage = .StartTls
+                return command("STARTTLS")
+            }
+            if t.user.is_empty() { return envelope_from(mut t)? }
+            log_in(mut t)?
+        }
+        .StartTls => {
+            expect(r, 220, "STARTTLS")?
+            .Upgrade
+        }
+        .LoginName => {
+            expect(r, 334, "login")?
+            t.stage = .LoginPassword
+            command(base64(t.user))
+        }
+        .LoginPassword => {
+            expect(r, 334, "login")?
+            t.stage = .Login
+            command(base64(t.password.expose().to_owned()))
+        }
+        .Login => {
+            expect(r, 235, "login")?
+            envelope_from(mut t)?
+        }
+        .From => {
+            expect(r, 250, "sender")?
+            next_recipient(mut t, 0)
+        }
+        .To(sent) => {
+            // 251 is a server that passes the message on for a recipient that moved.
+            if r.code != 251 { expect(r, 250, "recipient")? }
+            next_recipient(mut t, sent)
+        }
+        .Data => {
+            expect(r, 354, "DATA")?
+            t.stage = .Answer
+            let .Some(e) = t.envelope else { return .Done("") }
+            // `mail.encode` ends in CRLF and never starts a line with a dot.
+            let bytes = e.data.clone()
+            bytes.push_bytes(b".\r\n")
+            .Send(bytes)
+        }
+        .Answer => {
+            expect(r, 250, "message")?
+            .Done(r.lines[r.lines.len() - 1].clone())
+        }
+    }
+}
+
+priv fn expect(r: Reply, code: u16, what: str) fails { mail.Error } {
+    if r.code == code { return }
+    let said = std.text.join(r.lines, " ")
+    let end = std.num.min<u64>(said.len(), 300)
+    let detail = "the server refused the $what: ${r.code} ${said[0..end]}"
+    if r.code >= 500 { fail mail.Error.Rejected { status: r.code, detail } }
+    fail mail.Error.Unavailable { detail, retry_after_ms: 0 }
+}
+
+/// The words after `AUTH`, such as `PLAIN LOGIN`.
+priv fn log_in(mut t: Talk) -> Step fails { mail.Error } {
+    let ways = ""
+    for offer in t.offers {
+        if offer.starts_with("AUTH ") { ways = "${offer[4..offer.len()]} " }
+    }
+    if ways.contains(" PLAIN ") {
+        t.stage = .Login
+        return command("AUTH PLAIN ${base64("\0${t.user}\0${t.password.expose()}")}")
+    }
+    if ways.contains(" LOGIN ") {
+        t.stage = .LoginName
+        return command("AUTH LOGIN")
+    }
+    fail refused("the server offers no login this library knows (PLAIN or LOGIN)")
+}
+
+priv fn envelope_from(mut t: Talk) -> Step fails { mail.Error } {
+    let .Some(e) = t.envelope else { return .Done("") }
+    for offer in t.offers {
+        if offer.starts_with("SIZE ") {
+            let most = std.num.parse_u64(offer[5..offer.len()].trim()) ?? 0
+            if most > 0 && e.data.len() > most {
+                fail mail.Error.Rejected { status: 552, detail: "the message has ${e.data.len()} bytes, and the server takes $most" }
+            }
+        }
+    }
+    let line = "MAIL FROM:<${e.from}>"
+    t.stage = .From
+    command(line)
+}
+
+priv fn next_recipient(mut t: Talk, sent: u64) -> Step {
+    let .Some(e) = t.envelope else { return .Done("") }
+    if sent < e.to.len() {
+        let line = "RCPT TO:<${e.to[sent]}>"
+        t.stage = .To(sent + 1)
+        return command(line)
+    }
+    t.stage = .Data
+    command("DATA")
+}
+
+priv fn base64(s: str) -> str { std.enc.base64_str(std.bytes.of_str(s).view_of(), .Standard) }

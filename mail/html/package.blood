@@ -1,0 +1,10 @@
+/// HTML for email: ready-made blocks, your own templates with fields, and the plain-text version.
+Package {
+    name: "mail.html"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "mail", caps: [] }
+        Dep { name: "html", source: .Blood, caps: [] }
+    ]
+}

@@ -1,0 +1,295 @@
+namespace mail.html
+
+/// Where a field stands, which decides how its value is made safe.
+@derive(Copy, Eq, Show)
+priv enum Place {
+    /// Between tags.
+    Words
+    /// `{{{name}}}` between tags: HTML that goes in as it is.
+    Markup
+    /// In a quoted attribute.
+    Attribute
+    /// The start of a link: the value is a whole address.
+    Link
+    /// The start of a picture's address.
+    Picture
+    /// Later in a link: the value is one piece of an address.
+    LinkPart
+    /// In a `style` attribute.
+    Style
+}
+
+@derive(Eq, Show)
+priv enum Piece {
+    Fixed { text: str }
+    Field { name: str, place: Place }
+}
+
+/// Your own HTML with fields to fill: `{{name}}` is escaped for where it stands, and
+/// `{{{name}}}` puts in HTML as it is.
+///
+/// A field that could not be made safe, such as one inside `<script>`, fails `parse`.
+@derive(Eq, Show)
+pub struct Template {
+    priv pieces: Vec<Piece>
+    priv text: Vec<Piece>
+}
+
+/// Reads a template. Load it from a file with `std.sys.Fs.read_text`.
+pub fn Template.parse(source: str) -> Template fails { mail.Error } {
+    Template { pieces: read_html(source)?, text: [] }
+}
+
+/// Uses `source`, with the same kind of fields, as the plain-text version. Without it the text is
+/// made from the HTML.
+pub fn Template.with_text(move t: Template, source: str) -> Template fails { mail.Error } {
+    t.text = read_text_version(source)?
+    t
+}
+
+/// The names of the fields, each once, in the order they appear.
+pub fn Template.fields(t: Template) -> Vec<str> {
+    let out: Vec<str> = []
+    add_fields(mut out, t.pieces)
+    add_fields(mut out, t.text)
+    out
+}
+
+priv fn add_fields(mut out: Vec<str>, pieces: Vec<Piece>) {
+    for p in pieces {
+        if p is .Field { name, .. } {
+            if !out.contains(name) { out.push(name.clone()) }
+        }
+    }
+}
+
+/// Fills every field. A field without a value and a value without a field both fail, so a typo
+/// never reaches an inbox.
+pub fn Template.fill(t: Template, values: [(str, str)]) -> mail.Body fails { mail.Error } {
+    let fields = t.fields()
+    for v in values {
+        if !fields.contains(v.0) { fail bad("template", "has no field {{${v.0}}}") }
+    }
+    let filled: str = ""
+    for p in t.pieces {
+        match p {
+            .Fixed(text) => filled.push(text)
+            .Field { name, place } => filled.push(made_safe(name, value_of(values, name)?, place)?)
+        }
+    }
+    if t.text.is_empty() { return mail.Body { text: to_text(filled), html: filled } }
+    let words: str = ""
+    for p in t.text {
+        match p {
+            .Fixed(text) => words.push(text)
+            .Field { name, .. } => words.push(value_of(values, name)?)
+        }
+    }
+    mail.Body { html: filled, text: words }
+}
+
+priv fn value_of(values: [(str, str)], name: str) -> str fails { mail.Error } {
+    for v in values {
+        if v.0 == name { return v.1.clone() }
+    }
+    fail bad("template", "needs a value for {{$name}}")
+}
+
+priv fn made_safe(name: str, value: str, place: Place) -> str fails { mail.Error } {
+    match place {
+        .Words => lines(value)
+        .Markup => value.clone()
+        .Attribute => html.escape_attr(value)
+        .Link => {
+            if !is_link(value) { fail bad("template", "needs a whole https:, http:, mailto: or tel: link in {{$name}}") }
+            html.escape_attr(value)
+        }
+        .Picture => {
+            if !is_picture(value) { fail bad("template", "needs a whole https:, http: or cid: address in {{$name}}") }
+            html.escape_attr(value)
+        }
+        .LinkPart => percent_encoded(value)
+        .Style => {
+            for i in 0..value.len() {
+                let c = value.byte(i)
+                if !(std.text.is_ascii_alnum(c) || c == '#' || c == '.' || c == '%' || c == ' ' || c == '-') {
+                    fail bad("template", "needs a plain CSS value, such as #19191b or 12px, in {{$name}}")
+                }
+            }
+            value.clone()
+        }
+    }
+}
+
+priv fn percent_encoded(value: str) -> str {
+    let out: str = ""
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if std.text.is_ascii_alnum(c) || c == '-' || c == '.' || c == '_' || c == '~' {
+            out.push(value[i..i + 1])
+        } else {
+            out.push("%")
+            out.push(std.enc.hex_str_in([c], .Upper))
+        }
+    }
+    out
+}
+
+@derive(Copy, Eq)
+priv enum Where {
+    Words
+    Tag
+    Value { quote: u8 }
+    Comment
+}
+
+priv fn read_html(source: str) -> Vec<Piece> fails { mail.Error } {
+    let pieces: Vec<Piece> = []
+    let at: Where = .Words
+    // The attribute being read, and where its value began in `source`.
+    let word_from: u64 = 0
+    let attribute_name: str = ""
+    let value_from: u64 = 0
+    let tag_from: u64 = 0
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < source.len() {
+        if starts_at(source, "{{", i) {
+            let hole = read_field(source, i)?
+            pieces.push(.Fixed(source[from..i].clone()))
+            let place = field_place(hole, at, attribute_name, i == value_from)?
+            pieces.push(.Field { name: hole.name.clone(), place })
+            i = hole.end
+            from = i
+            continue
+        }
+        let c = source.byte(i)
+        match at {
+            .Words => {
+                if starts_at(source, "<!--", i) && !starts_at(source, "<!--[if", i) {
+                    if starts_at(source, "<!-->", i) { i += 4 } else { at = .Comment }
+                } else if c == '<' && i + 1 < source.len() && opens_tag(source.byte(i + 1)) {
+                    at = .Tag
+                    tag_from = i + 1
+                    word_from = i + 1
+                }
+            }
+            .Comment => {
+                if starts_at(source, "-->", i) {
+                    i += 2
+                    at = .Words
+                }
+            }
+            .Tag => {
+                if c == '>' {
+                    at = .Words
+                    let name = tag_name(source[tag_from..i])
+                    if name == "style" || name == "script" {
+                        let end = after_closing(source, name, i)
+                        if source[i..end].contains("{{") && name == "script" {
+                            fail bad("template", "has a field inside <script>, where it cannot be made safe")
+                        }
+                        // CSS may hold `{{` of its own, so <style> is kept as it is.
+                        i = end
+                        continue
+                    }
+                } else if c == '"' || c == '\'' {
+                    attribute_name = source[word_from..i].trim().replace("=", "").trim().lower()
+                    at = .Value { quote: c }
+                    value_from = i + 1
+                } else if is_space(c) && !only_spaces_until_equals(source, i) && !after_equals(source, i) {
+                    word_from = i + 1
+                }
+            }
+            .Value(quote) => {
+                if c == quote {
+                    at = .Tag
+                    word_from = i + 1
+                }
+            }
+        }
+        i += 1
+    }
+    pieces.push(.Fixed(source[from..source.len()].clone()))
+    pieces
+}
+
+/// Spaces around `=` belong to the attribute: `href = "..."`.
+priv fn only_spaces_until_equals(source: str, from: u64) -> bool {
+    let i = from
+    while i < source.len() && is_space(source.byte(i)) { i += 1 }
+    i < source.len() && source.byte(i) == '='
+}
+
+priv fn after_equals(source: str, from: u64) -> bool {
+    let i = from
+    while i > 0 && is_space(source.byte(i)) { i -= 1 }
+    source.byte(i) == '='
+}
+
+priv fn opens_tag(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '/' || c == '!' }
+
+priv fn starts_at(source: str, mark: str, at: u64) -> bool {
+    // Bytes, not a slice: `at` can be inside a character.
+    if at + mark.len() > source.len() { return false }
+    for i in 0..mark.len() {
+        if source.byte(at + i) != mark.byte(i) { return false }
+    }
+    true
+}
+
+priv struct Hole { name: str, markup: bool, end: u64 }
+
+priv fn read_field(source: str, from: u64) -> Hole fails { mail.Error } {
+    let markup = starts_at(source, "{{{", from)
+    let open: u64 = if markup { 3 } else { 2 }
+    let close = if markup { "}}}" } else { "}}" }
+    let end = source.find_from(close, from) ?? fail bad("template", "has a {{ that is never closed")
+    let name: str = source[from + open..end].trim()
+    if name.is_empty() { fail bad("template", "has a field without a name") }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !(std.text.is_ascii_alnum(c) || c == '_' || c == '-' || c == '.') {
+            fail bad("template", "has a field name with something other than letters, digits, _, - and .")
+        }
+    }
+    Hole { name, markup, end: end + close.len() }
+}
+
+priv fn field_place(hole: Hole, at: Where, attribute: str, starts_value: bool) -> Place fails { mail.Error } {
+    if hole.markup {
+        if at == Where.Words { return .Markup }
+        fail bad("template", "has {{{${hole.name}}}} inside a tag, where only {{${hole.name}}} is safe")
+    }
+    match at {
+        .Words => .Words
+        .Tag => fail bad("template", "has {{${hole.name}}} in a tag but outside quotes")
+        .Comment => fail bad("template", "has {{${hole.name}}} in a comment")
+        .Value(_) => {
+            if attribute.starts_with("on") || attribute == "srcdoc" || attribute == "srcset" {
+                fail bad("template", "has {{${hole.name}}} in $attribute, where it cannot be made safe")
+            }
+            if attribute == "style" { return .Style }
+            if attribute == "href" || attribute == "action" || attribute == "formaction" {
+                return if starts_value { .Link } else { .LinkPart }
+            }
+            if attribute == "src" || attribute == "background" || attribute == "poster" {
+                return if starts_value { .Picture } else { .LinkPart }
+            }
+            .Attribute
+        }
+    }
+}
+
+priv fn read_text_version(source: str) -> Vec<Piece> fails { mail.Error } {
+    let pieces: Vec<Piece> = []
+    let from: u64 = 0
+    while (try source.find_from("{{", from)).ok() is .Some(at) {
+        let hole = read_field(source, at)?
+        pieces.push(.Fixed(source[from..at].clone()))
+        pieces.push(.Field { name: hole.name.clone(), place: .Words })
+        from = hole.end
+    }
+    pieces.push(.Fixed(source[from..source.len()].clone()))
+    pieces
+}

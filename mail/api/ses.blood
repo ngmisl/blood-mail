@@ -1,0 +1,84 @@
+/// Amazon SES: the message goes as MIME, and AWS Signature Version 4 signs the request.
+namespace mail.api
+
+priv const SES_PATH: str = "/v2/email/outbound-emails"
+
+priv fn ses_body(m: mail.Message, unique: str, now: std.time.Timestamp) -> str fails { mail.Error } {
+    let raw = std.enc.base64_str(mail.encode(m, unique, now)?.view_of(), .Standard)
+    json({ mut w =>
+        field(mut w, "FromEmailAddress", m.from.email)
+        w.key("Destination")
+        w.object({ mut w =>
+            emails(mut w, "ToAddresses", m.to)
+            emails(mut w, "CcAddresses", m.cc)
+            // SES delivers to these, and the MIME message does not name them.
+            emails(mut w, "BccAddresses", m.bcc)
+        })
+        w.key("Content")
+        w.object({ mut w =>
+            w.key("Raw")
+            w.object({ mut w => field(mut w, "Data", raw) })
+        })
+        if !m.tags.is_empty() {
+            w.key("EmailTags")
+            w.array({ mut w =>
+                for t in m.tags {
+                    w.object({ mut w =>
+                        field(mut w, "Name", t.name)
+                        field(mut w, "Value", t.value)
+                    })
+                }
+            })
+        }
+    })
+}
+
+priv fn emails(mut w: std.json.Writer, key: str, list: Vec<mail.Address>) {
+    if list.is_empty() { return }
+    w.key(key)
+    w.array({ mut w =>
+        for a in list { w.str(a.email) }
+    })
+}
+
+priv fn signed(p: Provider, move r: http.ClientRequest, body: str, now: std.time.Timestamp) -> http.ClientRequest fails { http.InvalidHeader } {
+    let stamp = std.time.format_civil(std.time.utc(now), "%Y%m%dT%H%M%SZ")
+    let token: view str = p.session.expose()
+    let host = p.base.replace("https://", "").replace("http://", "")
+    let out = r.with_header("Content-Type", "application/json")?
+        .with_header("X-Amz-Date", stamp)?
+        .with_header("Authorization", authorization(p, host, body, stamp))?
+    if token.is_empty() { out } else { out.with_header("X-Amz-Security-Token", token)? }
+}
+
+/// `stamp` is the time as `20261227T120000Z`.
+priv fn authorization(p: Provider, host: str, body: str, stamp: str) -> str {
+    let token: view str = p.session.expose()
+    let names: str = "content-type;host;x-amz-date"
+    let headers: str = "content-type:application/json\nhost:$host\nx-amz-date:$stamp\n"
+    if !token.is_empty() {
+        names.push(";x-amz-security-token")
+        headers.push("x-amz-security-token:$token\n")
+    }
+    let request = "POST\n$SES_PATH\n\n$headers\n$names\n${sha256_hex(body)}"
+    let day = stamp[0..8].clone()
+    let scope = "$day/${p.aws_region}/ses/aws4_request"
+    let to_sign = "AWS4-HMAC-SHA256\n$stamp\n$scope\n${sha256_hex(request)}"
+    let secret: view str = p.secret.expose()
+    let k1 = hmac(std.bytes.of_str("AWS4$secret").view_of(), day)
+    let k2 = hmac(k1.view_of(), p.aws_region)
+    let k3 = hmac(k2.view_of(), "ses")
+    let k4 = hmac(k3.view_of(), "aws4_request")
+    let signature = std.enc.hex_str(hmac(k4.view_of(), to_sign).view_of())
+    "AWS4-HMAC-SHA256 Credential=${p.key.expose()}/$scope, SignedHeaders=$names, Signature=$signature"
+}
+
+priv fn hmac(key: [u8], data: str) -> Vec<u8> {
+    let tag = std.crypto.hmac_sha256(key, std.bytes.of_str(data).view_of())
+    tag[0..32].to_vec()
+}
+
+priv fn sha256_hex(data: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(data).view_of())
+    std.enc.hex_str(digest[0..32])
+}

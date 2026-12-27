@@ -1,0 +1,258 @@
+/// One connection to a server: TCP, then TLS 1.3, with one deadline for everything.
+namespace mail.smtp
+
+priv linear enum Socket {
+    Plain(std.os.Fd)
+    Tls(tls.io.Stream)
+}
+
+priv linear struct Link {
+    socket: Socket
+    poll: std.sys.Poller
+    deadline: u64
+}
+
+/// Why a connection stopped working.
+@derive(Eq, Show)
+priv struct Broken {
+    reason: str
+    /// Trying again will not help: the certificate is wrong.
+    for_good: bool = false
+}
+
+priv fn broken(reason: str) -> Broken { Broken { reason: reason.clone() } }
+
+priv fn is_blocked(e: std.sys.IoError) -> bool { e.kind is .WouldBlock }
+
+priv fn both() -> std.sys.Interest { std.sys.Interest.of(.Readable).with(.Writable) }
+
+priv fn connect(host: str, port: u16, deadline: u64) -> Link
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { Broken } {
+    let addresses: Vec<str> = if (try std.sys.IpAddr.parse(host)) is .Ok(_) { [host.clone()] } else {
+        try { std.sys.Dns.resolve(host)? } catch { _ => fail broken("its address was not found") }
+    }
+    let last = broken("its address was not found")
+    for text in addresses {
+        if (try std.sys.IpAddr.parse(text)) is .Ok(ip) {
+            let now = std.sys.Clock.now()
+            if now >= deadline { fail broken("it did not answer in time") }
+            let left = deadline - now
+            let wait = std.os.Timespec { sec: (left / 1_000_000_000).to_i64(), nsec: (left % 1_000_000_000).to_i64() }
+            match move (try std.sys.Net.connect(std.sys.SocketAddr.from_ip(ip, port), .Some(wait))) {
+                .Ok(fd) => return open_link(move fd, deadline)?
+                .Err(e) => { last = broken(if e.kind is .TimedOut { "it did not answer in time" } else { "it refused the connection" }) }
+            }
+        }
+    }
+    fail last
+}
+
+priv fn open_link(move fd: std.os.Fd, deadline: u64) -> Link needs { std.sys.Net, std.sys.Poll } fails { Broken } {
+    let ready: Result<std.sys.Poller, std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        let poll = std.sys.Poll.open()?
+        errdefer close_poll(mut poll)
+        std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, both())?
+        .Ok(poll)
+    } catch { e => .Err(e) }
+    match move ready {
+        .Ok(poll) => Link { socket: .Plain(fd), poll, deadline }
+        .Err(_) => {
+            std.sys.Net.close_quiet(move fd)
+            fail broken("the system could not watch the connection")
+        }
+    }
+}
+
+priv fn close_poll(mut poll: std.sys.Poller) needs { std.sys.Poll } { std.sys.Poll.close(mut poll) ?? () }
+
+priv fn close_link(move link: Link) needs { std.sys.Net, std.sys.Poll } {
+    let Link { socket, poll, deadline: _ } = move link
+    close_poll(mut poll)
+    match move socket {
+        .Plain(fd) => std.sys.Net.close_quiet(move fd)
+        .Tls(stream) => { let _ = stream.shutdown_write().close() }
+    }
+}
+
+/// Waits until the connection can go on, or fails at the deadline.
+priv fn wait(fd: std.os.BorrowedFd, mut poll: std.sys.Poller, want: std.sys.Interest, deadline: u64)
+    needs { std.sys.Poll, std.sys.Clock } fails { Broken } {
+    let events: Vec<std.sys.PollEvent> = []
+    let now = std.sys.Clock.now()
+    if now >= deadline { fail broken("it did not answer in time") }
+    try {
+        std.sys.Poll.modify_fd(mut poll, fd, std.sys.Token { raw: 1 }, want)?
+        let _ = std.sys.Poll.wait(mut poll, mut events, .Some(deadline - now))?
+    } catch {
+        e => if !e.is_interrupted() { fail broken("the system could not watch the connection") }
+    }
+}
+
+/// Switches an open connection to TLS. It closes the connection when that fails.
+priv fn upgrade(move link: Link, host: str, move roots: tls.TrustStore) -> Link
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Broken } {
+    let Link { socket, poll, deadline } = move link
+    let fd = match move socket {
+        .Plain(fd) => fd
+        .Tls(stream) => {
+            close_poll(mut poll)
+            stream.close()
+            fail broken("it was asked for TLS twice")
+        }
+    }
+    let ready: Result<(tls.ServerName, [u8; 32]), Broken> = try { .Ok((server_name(host)?, seed()?)) } catch { e => .Err(e) }
+    let (name, random) = match move ready {
+        .Ok(pair) => pair
+        .Err(e) => {
+            close_poll(mut poll)
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        }
+    }
+    let config = tls.ClientConfig { server_name: name, roots }
+    let first = tls.io.Handshake.client_manual(move config, move fd, random, std.sys.Clock.wall())
+    loop (hs: tls.io.Handshake = first) {
+        let step = try { hs.advance()? } catch {
+            e => {
+                close_poll(mut poll)
+                fail tls_broken(e)
+            }
+        }
+        match move step {
+            .Open(stream) => break Link { socket: .Tls(stream), poll, deadline }
+            .Waiting(waiting) => {
+                let want = std.sys.Interest.of(if waiting.wants_write() { .Writable } else { .Readable })
+                match (try wait(waiting.borrow_fd(), mut poll, want, deadline)) {
+                    .Ok(_) => continue(waiting)
+                    .Err(e) => {
+                        waiting.close()
+                        close_poll(mut poll)
+                        fail e
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn server_name(host: str) -> tls.ServerName fails { Broken } {
+    tls.ServerName.parse(host) ?? fail Broken { reason: "its name cannot be in a certificate", for_good: true }
+}
+
+priv fn seed() -> [u8; 32] needs { std.sys.Random } fails { Broken } {
+    let bytes = std.sys.Random.bytes(32) ?? fail broken("the system gave no random bytes")
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { out[i] = bytes[i] }
+    out
+}
+
+/// A lost connection may heal. A refused certificate or handshake will not.
+priv fn tls_broken(e: tls.Error) -> Broken {
+    match e {
+        .Io { .. } | .Truncated { .. } => broken("it closed the connection")
+        _ => Broken { reason: "TLS 1.3 failed: $e", for_good: true }
+    }
+}
+
+/// Reads what has arrived into `into`, waiting for at least a byte. The connection comes back.
+priv fn receive(move link: Link, mut into: std.bytes.Bytes) -> (Link, Result<(), Broken>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop (now: Link = link) {
+        let Link { socket, poll, deadline } = move now
+        let (after, got) = read_some(move socket, mut into)
+        let link2 = Link { socket: after, poll, deadline }
+        match move got {
+            .Err(e) => break (link2, .Err(e.clone()))
+            .Ok(.Some(n)) => break (link2, if n == 0 { .Err(broken("it closed the connection")) } else { .Ok(()) })
+            .Ok(.None) => match (try wait_link(mut link2, false)) {
+                .Ok(_) => continue(link2)
+                .Err(e) => break (link2, .Err(e.clone()))
+            }
+        }
+    }
+}
+
+/// `None` when nothing has arrived yet, and 0 bytes when nothing will.
+priv fn read_some(move socket: Socket, mut into: std.bytes.Bytes) -> (Socket, Result<Option<u64>, Broken>) needs { std.sys.Net } {
+    match move socket {
+        .Plain(fd) => {
+            let got: Result<Option<u64>, Broken> = try { .Ok(.Some(std.sys.Net.recv_upto(fd, mut into, 16_384)?)) } catch {
+                e => if is_blocked(e) || e.is_interrupted() { .Ok(.None) } else { .Err(broken("it closed the connection")) }
+            }
+            (.Plain(fd), got)
+        }
+        .Tls(stream) => {
+            let (after, flow) = stream.read(mut into)
+            (.Tls(after), moved(flow, true))
+        }
+    }
+}
+
+priv fn moved(flow: tls.io.Flow, reading: bool) -> Result<Option<u64>, Broken> {
+    match flow {
+        .Moved(n) => .Ok(.Some(n))
+        .Blocked => .Ok(.None)
+        .Ended => if reading { .Ok(.Some(0)) } else { .Err(broken("it closed the connection")) }
+        .Failed(error) => .Err(tls_broken(error))
+    }
+}
+
+/// Sends all of `data`. The connection comes back.
+priv fn send_all(move link: Link, data: [u8]) -> (Link, Result<(), Broken>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop (now: Link = link, at: u64 = 0) {
+        let Link { socket, poll, deadline } = move now
+        let (after, sent) = write_some(move socket, data[at..data.len()])
+        let link2 = Link { socket: after, poll, deadline }
+        match move sent {
+            .Err(e) => break (link2, .Err(e.clone()))
+            .Ok(.Some(n)) => {
+                if at == data.len() { break (link2, .Ok(())) }
+                continue(link2, at + n)
+            }
+            .Ok(.None) => match (try wait_link(mut link2, true)) {
+                .Ok(_) => continue(link2, at)
+                .Err(e) => break (link2, .Err(e.clone()))
+            }
+        }
+    }
+}
+
+/// With no `data` left, pushes out what TLS still holds.
+priv fn write_some(move socket: Socket, data: [u8]) -> (Socket, Result<Option<u64>, Broken>) needs { std.sys.Net } {
+    match move socket {
+        .Plain(fd) => {
+            let none: [u8; 0] = []
+            let sent: Result<Option<u64>, Broken> = if data.len() == 0 { .Ok(.Some(0)) } else {
+                try { .Ok(.Some(std.sys.Net.send_vectored2(fd, data, none)?)) } catch {
+                    e => if is_blocked(e) || e.is_interrupted() { .Ok(.None) } else { .Err(broken("it closed the connection")) }
+                }
+            }
+            (.Plain(fd), sent)
+        }
+        .Tls(stream) => {
+            if data.len() == 0 {
+                let flushed = stream.flush()
+                return (.Tls(stream), match flushed {
+                    .Done => .Ok(.Some(0))
+                    .Pending => .Ok(.None)
+                    .Failed(error) => .Err(tls_broken(error))
+                })
+            }
+            let (after, flow) = stream.write(data[0..std.num.min<u64>(16_384, data.len())])
+            (.Tls(after), moved(flow, false))
+        }
+    }
+}
+
+priv fn wait_link(mut link: Link, writing: bool) needs { std.sys.Poll, std.sys.Clock } fails { Broken } {
+    match link.socket {
+        .Plain(fd) => wait(fd.borrow(), mut link.poll, std.sys.Interest.of(if writing { .Writable } else { .Readable }), link.deadline)?
+        .Tls(stream) => {
+            // TLS can owe the server bytes while we read.
+            let want = if writing { std.sys.Interest.of(.Writable) } else if stream.wants_write() { both() } else { std.sys.Interest.of(.Readable) }
+            wait(stream.borrow_fd(), mut link.poll, want, link.deadline)?
+        }
+    }
+}

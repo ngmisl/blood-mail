@@ -1,0 +1,223 @@
+namespace mail.api
+
+fn sample() -> mail.Message {
+    mail.Message.new("Acme <hi@acme.com>", "Ana <ana@example.com>", "Welcome")
+        .with_text("Hello")
+        .with_html("<p>Hello</p>")
+}
+
+fn at() -> std.time.Timestamp fails { std.Malformed } { std.time.parse_rfc3339("2026-12-27T09:05:03Z")? }
+
+/// Every provider, each with keys that are easy to look for.
+fn everyone() -> Vec<Provider> {
+    [
+        brevo("KEY"),
+        mailersend("KEY"),
+        mailjet("KEY", "SECRET"),
+        mailpace("KEY"),
+        mailtrap("KEY"),
+        postmark("KEY"),
+        resend("KEY"),
+        sendgrid("KEY"),
+        ses("eu-west-1", "KEY", "SECRET"),
+        smtp2go("KEY"),
+        zeptomail("KEY"),
+    ]
+}
+
+/// An answer each provider gives when it takes a message.
+fn yes(p: Provider) -> str {
+    match p.kind {
+        .Brevo => "{\"messageId\":\"m-1\"}"
+        .MailerSend | .SendGrid => ""
+        .Mailjet => "{\"Messages\":[{\"Status\":\"success\",\"To\":[{\"MessageUUID\":\"m-1\"}]}]}"
+        .MailPace => "{\"id\":\"m-1\",\"status\":\"queued\"}"
+        .Mailtrap => "{\"success\":true,\"message_ids\":[\"m-1\"]}"
+        .Postmark => "{\"ErrorCode\":0,\"MessageID\":\"m-1\"}"
+        .Resend => "{\"id\":\"m-1\"}"
+        .Ses => "{\"MessageId\":\"m-1\"}"
+        .Smtp2go => "{\"data\":{\"succeeded\":1,\"failed\":0,\"email_id\":\"m-1\"}}"
+        .ZeptoMail => "{\"request_id\":\"m-1\"}"
+    }
+}
+
+/// What sending through `p` comes to when the provider answers so.
+fn sent(p: Provider, status: u16, body: str) -> Result<mail.Receipt, mail.Error>
+    needs { http.Client, http.ClientStubCtrl, std.sys.Clock, std.sys.Random } {
+    http.ClientStubCtrl.set_default_reply(.Some(.Ok { status, body: std.bytes.of_str(body) }))
+    try deliver(p, sample())
+}
+
+/// What a broken exchange comes to.
+fn broke(move kind: http.RequestError) -> Result<mail.Receipt, mail.Error>
+    needs { http.Client, http.ClientStubCtrl, std.sys.Clock, std.sys.Random } {
+    http.ClientStubCtrl.set_default_reply(.Some(.Err { kind }))
+    try deliver(resend("KEY"), sample())
+}
+
+test "sends to each provider and reads its id" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        for p in everyone() {
+            let receipt = sent(p, 200, yes(p))?
+            assert receipt.provider == p.name()
+            if !(p.kind is .MailerSend | .SendGrid) { assert receipt.id == "m-1" }
+        }
+    }
+}
+
+test "each provider gets its own address and login" {
+    let want = [
+        ("https://api.brevo.com/v3/smtp/email", "api-key", "KEY"),
+        ("https://api.mailersend.com/v1/email", "Authorization", "Bearer KEY"),
+        ("https://api.mailjet.com/v3.1/send", "Authorization", "Basic S0VZOlNFQ1JFVA=="),
+        ("https://app.mailpace.com/api/v1/send", "MailPace-Server-Token", "KEY"),
+        ("https://send.api.mailtrap.io/api/send", "Authorization", "Bearer KEY"),
+        ("https://api.postmarkapp.com/email", "X-Postmark-Server-Token", "KEY"),
+        ("https://api.resend.com/emails", "Authorization", "Bearer KEY"),
+        ("https://api.sendgrid.com/v3/mail/send", "Authorization", "Bearer KEY"),
+        ("https://email.eu-west-1.amazonaws.com/v2/email/outbound-emails", "X-Amz-Date", "20261227T090503Z"),
+        ("https://api.smtp2go.com/v3/email/send", "X-Smtp2go-Api-Key", "KEY"),
+        ("https://api.zeptomail.com/v1.1/email", "Authorization", "Zoho-enczapikey KEY"),
+    ]
+    let all = everyone()
+    for i in 0..all.len() {
+        let request = request_for(all[i], sample(), "abc", at()?)?
+        assert request.url == want[i].0
+        assert (request.headers.get(want[i].1) ?? "") == want[i].2
+    }
+}
+
+test "every body is JSON" {
+    for p in everyone() {
+        let request = request_for(p, sample(), "abc", at()?)?
+        let .Json(body) = request.body else { assert false }
+        assert std.json.Value.parse(body)?.is_object()
+    }
+}
+
+test "resend body" {
+    let m = sample().add_reply_to("help@acme.com").with_tag("kind", "welcome").with_header("X-A", "1")
+        .attach(mail.Attachment.inline("logo", "l.png", "image/png", b"abc")).with_send_at(at()?)
+    assert resend_body(m) == "{\"from\":\"\\\"Acme\\\" <hi@acme.com>\",\"to\":[\"\\\"Ana\\\" <ana@example.com>\"],\"reply_to\":[\"help@acme.com\"],\"subject\":\"Welcome\",\"html\":\"<p>Hello</p>\",\"text\":\"Hello\",\"headers\":{\"X-A\":\"1\"},\"attachments\":[{\"filename\":\"l.png\",\"content\":\"YWJj\",\"content_type\":\"image/png\",\"content_id\":\"logo\"}],\"tags\":[{\"name\":\"kind\",\"value\":\"welcome\"}],\"scheduled_at\":\"2026-12-27T09:05:03Z\"}"
+}
+
+test "postmark body" {
+    let m = sample().add_to("bo@example.com").with_tag("kind", "welcome").with_header("X-A", "1")
+    assert postmark_body(m) == "{\"From\":\"\\\"Acme\\\" <hi@acme.com>\",\"To\":\"\\\"Ana\\\" <ana@example.com>, bo@example.com\",\"Subject\":\"Welcome\",\"HtmlBody\":\"<p>Hello</p>\",\"TextBody\":\"Hello\",\"Tag\":\"welcome\",\"Headers\":[{\"Name\":\"X-A\",\"Value\":\"1\"}]}"
+}
+
+test "sendgrid body" {
+    assert sendgrid_body(sample().with_send_at(at()?)) == "{\"personalizations\":[{\"to\":[{\"email\":\"ana@example.com\",\"name\":\"Ana\"}]}],\"from\":{\"email\":\"hi@acme.com\",\"name\":\"Acme\"},\"subject\":\"Welcome\",\"content\":[{\"type\":\"text/plain\",\"value\":\"Hello\"},{\"type\":\"text/html\",\"value\":\"<p>Hello</p>\"}],\"send_at\":1798362303}"
+}
+
+test "mailjet body" {
+    let m = sample().attach(mail.Attachment.new("a.txt", "text/plain", b"abc"))
+    assert mailjet_body(m) == "{\"Messages\":[{\"From\":{\"Email\":\"hi@acme.com\",\"Name\":\"Acme\"},\"To\":[{\"Email\":\"ana@example.com\",\"Name\":\"Ana\"}],\"Subject\":\"Welcome\",\"HTMLPart\":\"<p>Hello</p>\",\"TextPart\":\"Hello\",\"Attachments\":[{\"Filename\":\"a.txt\",\"ContentType\":\"text/plain\",\"Base64Content\":\"YWJj\"}]}]}"
+}
+
+test "smtp2go schedule and reply address" {
+    let body = smtp2go_body(sample().add_reply_to("help@acme.com").with_send_at(at()?))
+    assert body.contains("\"custom_headers\":[{\"header\":\"Reply-To\",\"value\":\"help@acme.com\"}]")
+    assert body.contains("\"schedule\":\"2026-12-27 09:05:03 +0000\"")
+}
+
+test "zeptomail wraps recipients" {
+    assert zeptomail_body(sample()).contains("\"to\":[{\"email_address\":{\"address\":\"ana@example.com\",\"name\":\"Ana\"}}]")
+}
+
+/// The expected values come from botocore 1.45.8.
+test "signs like the AWS library" {
+    let p = ses("eu-west-1", "AKIDEXAMPLE", "secret/KEY+1")
+    let host = "email.eu-west-1.amazonaws.com"
+    let body = "{\"a\":\"ż\"}"
+    assert authorization(p, host, body, "20261227T090503Z") == "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20261227/eu-west-1/ses/aws4_request, SignedHeaders=content-type;host;x-amz-date, Signature=a7f79f0b8facb9293f4a2558b67c49f8770231e0fde1c319bf8f34678f278b53"
+    assert authorization(p.with_session_token("tok/en="), host, body, "20261227T090503Z") == "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20261227/eu-west-1/ses/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-amz-security-token, Signature=2c807e426a77f98de7e55e09dd9b8fbad2fd441e05557c2572f6189b3b3dad9d"
+}
+
+test "ses names hidden recipients only to SES" {
+    let body = ses_body(sample().add_bcc("spy@example.com"), "abc", at()?)?
+    let v = std.json.Value.parse(body)?
+    assert body.contains("\"BccAddresses\":[\"spy@example.com\"]")
+    let raw = v.get("Content")?.get("Raw")?.get("Data")?.as_str() ?? ""
+    let mime = std.text.from_utf8(std.enc.base64_decode_vec(std.bytes.of_str(raw).view_of(), .Standard)?)?
+    assert mime.contains("Subject: Welcome")
+    assert !mime.contains("spy@example.com")
+}
+
+test "statuses say whether a retry is safe" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        for p in everyone() {
+            assert sent(p, 400, "{\"message\":\"bad from\"}") is .Err(.Rejected { .. })
+            assert sent(p, 401, "") is .Err(.Rejected { .. })
+            assert sent(p, 429, "") is .Err(.Unavailable { .. })
+            assert sent(p, 500, "") is .Err(.Unknown { .. })
+            assert sent(p, 503, "<html>") is .Err(.Unknown { .. })
+        }
+    }
+}
+
+test "tells the provider's reason" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let .Err(.Rejected { status, detail }) = sent(resend("KEY"), 422, "{\"message\":\"The from field is wrong\"}") else { assert false }
+        assert status == 422
+        assert detail == "resend answered 422: The from field is wrong"
+    }
+}
+
+test "a 200 can still be a refusal" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        assert sent(postmark("KEY"), 200, "{\"ErrorCode\":406,\"Message\":\"Inactive recipient\"}") is .Err(.Rejected { .. })
+        assert sent(mailtrap("KEY"), 200, "{\"success\":false,\"errors\":[\"no\"]}") is .Err(.Rejected { .. })
+        assert sent(smtp2go("KEY"), 200, "{\"data\":{\"succeeded\":0,\"failed\":1,\"failures\":[\"no\"]}}") is .Err(.Rejected { .. })
+        assert sent(mailjet("KEY", "S"), 200, "{\"Messages\":[{\"Status\":\"error\",\"Errors\":[{\"ErrorMessage\":\"no\"}]}]}") is .Err(.Rejected { .. })
+        assert sent(mailjet("KEY", "S"), 200, "what") is .Err(.Unknown { .. })
+    }
+}
+
+test "broken connections say whether the message may be out" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        assert broke(.Connect { detail: "x" }) is .Err(.Unavailable { .. })
+        assert broke(.Dns { host: "x", detail: "x" }) is .Err(.Unavailable { .. })
+        assert broke(.Timeout { phase: .Connect }) is .Err(.Unavailable { .. })
+        assert broke(.Timeout { phase: .Header }) is .Err(.Unknown { .. })
+        assert broke(.Transport { detail: "x" }) is .Err(.Unknown { .. })
+    }
+}
+
+test "keys stay out of text" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        for p in everyone() {
+            let shown = "$p"
+            assert !shown.contains("KEY") && !shown.contains("SECRET")
+        }
+        let .Err(e) = sent(resend("KEY\r\nX: 1"), 200, "{}") else { assert false }
+        assert e is .Rejected { .. }
+        assert !"$e".contains("KEY")
+    }
+}
+
+test "refuses what a provider cannot carry" {
+    let m = sample().with_send_at(at()?)
+    assert (try postmark("KEY").check(m)) is .Err(.Invalid { .. })
+    assert (try resend("KEY").check(m)) is .Ok(_)
+    assert (try mailpace("KEY").check(sample().with_header("X-A", "1"))) is .Err(.Invalid { .. })
+    assert (try sendgrid("KEY").check(sample().with_header("X-A", "1").with_header("x-a", "2"))) is .Err(.Invalid { .. })
+    assert (try postmark("KEY").check(sample().with_header("X-A", "1").with_header("x-a", "2"))) is .Ok(_)
+}
+
+test "the backup never sends twice" {
+    let cases: Vec<(mail.Error, u64)> = [
+        (.Unavailable { detail: "down", retry_after_ms: 0 }, 1),
+        (.Rejected { status: 401, detail: "key" }, 1),
+        (.Unknown { detail: "lost" }, 0),
+        (.Invalid { field: "to", reason: "x" }, 0),
+    ]
+    for one in cases {
+        provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Random.Fixed, mail.Mailer.Failing(one.0.clone()), Backup(resend("KEY")) } {
+            http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: 200, body: std.bytes.of_str("{\"id\":\"m-1\"}") }))
+            let result = try mail.Mailer.send(sample())
+            assert (result is .Ok(_)) == (one.1 == 1)
+            assert http.ClientStubCtrl.request_count() == one.1
+        }
+    }
+}

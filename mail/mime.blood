@@ -1,0 +1,289 @@
+/// RFC 5322 and MIME encoding, for SMTP and for providers that take a whole message.
+namespace mail
+
+/// Longest line RFC 5322 allows, without its CRLF.
+priv const MAX_LINE: u64 = 998
+
+/// Writes `m` as the bytes SMTP carries: ASCII, CRLF line ends, no line over 998.
+///
+/// `unique` names this message in `Message-ID` and in the part boundaries, so pass fresh random
+/// letters and digits each time. `bcc` recipients are never written, and neither are `tags`.
+pub fn encode(m: Message, unique: str, date: std.time.Timestamp) -> Vec<u8> fails { Error } {
+    check(m)?
+    let out = std.bytes.Bytes.new()
+    put(mut out, "Date: ${rfc5322_date(date)}")
+    put_addresses(mut out, "From", [m.from.clone()])
+    put_addresses(mut out, "To", m.to)
+    put_addresses(mut out, "Cc", m.cc)
+    put_addresses(mut out, "Reply-To", m.reply_to)
+    put_text_header(mut out, "Subject", m.subject)?
+    put(mut out, "Message-ID: ${message_id(m, unique)}")
+    for h in m.headers { put_text_header(mut out, h.name, h.value)? }
+    put(mut out, "MIME-Version: 1.0")
+    put_mixed(mut out, m, unique)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The `Message-ID` that `encode` writes for the same `unique`.
+pub fn message_id(m: Message, unique: str) -> str { "<$unique@${m.from.domain()}>" }
+
+/// `Sun, 27 Dec 2026 12:00:00 +0000`
+priv fn rfc5322_date(t: std.time.Timestamp) -> str {
+    let days: [str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+    let months: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    let at = std.time.utc(t)
+    // 1970-01-01 was a Thursday, the fourth day of a week that starts on Monday.
+    let day = ((std.time.days_from_civil(at.date) % 7 + 7 + 3) % 7).to_u64()
+    let month = months[at.date.month.to_u64() - 1]
+    "${days[day]}, ${two(at.date.day.to_u64())} $month ${at.date.year} ${two(at.time.hour.to_u64())}:${two(at.time.minute.to_u64())}:${two(at.time.second.to_u64())} +0000"
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+priv fn put(mut out: std.bytes.Bytes, line: str) {
+    out.push_str(line)
+    out.push_str("\r\n")
+}
+
+// Body structure: mixed(related(alternative(text, html), pictures), files), leaving out the
+// levels a message does not need.
+
+priv fn put_mixed(mut out: std.bytes.Bytes, m: Message, unique: str) {
+    let files = [a.clone() for a in m.attachments if !shown_inline(m, a)]
+    if files.is_empty() {
+        put_related(mut out, m, unique)
+        return
+    }
+    let mark = "=_mixed_$unique"
+    put_multipart(mut out, "mixed", mark)
+    put(mut out, "--$mark")
+    put_related(mut out, m, unique)
+    for file in files {
+        put(mut out, "--$mark")
+        put_attachment(mut out, file, "attachment")
+    }
+    put(mut out, "--$mark--")
+}
+
+/// A picture needs HTML to be shown in. Without it, it travels as a plain file.
+priv fn shown_inline(m: Message, a: Attachment) -> bool { a.is_inline() && !m.html.is_empty() }
+
+priv fn put_related(mut out: std.bytes.Bytes, m: Message, unique: str) {
+    let pictures = [a.clone() for a in m.attachments if shown_inline(m, a)]
+    if pictures.is_empty() {
+        put_alternative(mut out, m, unique)
+        return
+    }
+    let mark = "=_related_$unique"
+    put_multipart(mut out, "related", mark)
+    put(mut out, "--$mark")
+    put_alternative(mut out, m, unique)
+    for picture in pictures {
+        put(mut out, "--$mark")
+        put_attachment(mut out, picture, "inline")
+    }
+    put(mut out, "--$mark--")
+}
+
+priv fn put_alternative(mut out: std.bytes.Bytes, m: Message, unique: str) {
+    if m.html.is_empty() {
+        put_body(mut out, "text/plain", m.text)
+        return
+    }
+    if m.text.is_empty() {
+        put_body(mut out, "text/html", m.html)
+        return
+    }
+    let mark = "=_alternative_$unique"
+    put_multipart(mut out, "alternative", mark)
+    put(mut out, "--$mark")
+    put_body(mut out, "text/plain", m.text)
+    put(mut out, "--$mark")
+    put_body(mut out, "text/html", m.html)
+    put(mut out, "--$mark--")
+}
+
+priv fn put_multipart(mut out: std.bytes.Bytes, kind: str, mark: str) {
+    put(mut out, "Content-Type: multipart/$kind;")
+    put(mut out, " boundary=\"$mark\"")
+    put(mut out, "")
+}
+
+priv fn put_body(mut out: std.bytes.Bytes, kind: str, body: str) {
+    put(mut out, "Content-Type: $kind; charset=utf-8")
+    put(mut out, "Content-Transfer-Encoding: quoted-printable")
+    put(mut out, "")
+    put_quoted_printable(mut out, body)
+    put(mut out, "")
+}
+
+priv fn put_attachment(mut out: std.bytes.Bytes, a: Attachment, disposition: str) {
+    put(mut out, "Content-Type: ${a.content_type}")
+    put(mut out, "Content-Transfer-Encoding: base64")
+    put(mut out, "Content-Disposition: $disposition;")
+    put_filename(mut out, a.name)
+    if !a.content_id.is_empty() { put(mut out, "Content-ID: <${a.content_id}>") }
+    put(mut out, "")
+    let encoded = std.enc.base64_str(a.data.view_of(), .Standard)
+    let at: u64 = 0
+    while at < encoded.len() {
+        let end = std.num.min<u64>(at + 76, encoded.len())
+        put(mut out, encoded[at..end])
+        at = end
+    }
+}
+
+/// `filename="report.pdf"`, or RFC 2231 pieces when the name is long or not ASCII.
+priv fn put_filename(mut out: std.bytes.Bytes, name: str) {
+    if is_ascii(name) && name.len() <= 60 {
+        put(mut out, " filename=${quoted(name)}")
+        return
+    }
+    let line: str = " filename*0*=utf-8''"
+    let piece: u64 = 0
+    for i in 0..name.len() {
+        if line.len() > 70 {
+            line.push(";")
+            put(mut out, line)
+            piece += 1
+            line = " filename*$piece*="
+        }
+        let c = name.byte(i)
+        if is_alphanumeric(c) || c == '.' || c == '-' || c == '_' {
+            line.push(name[i..i + 1])
+        } else {
+            line.push("%")
+            line.push(hex_pair(c))
+        }
+    }
+    put(mut out, line)
+}
+
+priv fn put_quoted_printable(mut out: std.bytes.Bytes, text: str) {
+    let column: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == '\r' || c == '\n' {
+            if c == '\r' && i + 1 < text.len() && text.byte(i + 1) == '\n' { i += 1 }
+            i += 1
+            out.push_str("\r\n")
+            column = 0
+            continue
+        }
+        let ends_line = i + 1 == text.len() || text.byte(i + 1) == '\n' || text.byte(i + 1) == '\r'
+        let plain = if c == ' ' || c == '\t' {
+            // A space that ends a line would be dropped on the way.
+            !ends_line
+        } else {
+            c > ' ' && c < 127 && c != '=' && !(c == '.' && column == 0)
+        }
+        let width: u64 = if plain { 1 } else { 3 }
+        // One column stays free for the `=` that joins the next line.
+        if column + width > 75 {
+            out.push_str("=\r\n")
+            column = 0
+        }
+        // A wrap can leave a dot first on its line, where SMTP gives it a meaning.
+        if plain && !(c == '.' && column == 0) {
+            out.push_byte(c)
+            column += 1
+        } else {
+            out.push_str("=")
+            out.push_str(hex_pair(c))
+            column += 3
+        }
+        i += 1
+    }
+}
+
+priv fn put_addresses(mut out: std.bytes.Bytes, name: str, list: Vec<Address>) {
+    if list.is_empty() { return }
+    out.push_str(name)
+    out.push_str(": ")
+    for i in 0..list.len() {
+        if i > 0 { out.push_str(",\r\n ") }
+        let a = list[i]
+        if a.name.is_empty() {
+            out.push_str(a.email)
+        } else {
+            if is_ascii(a.name) && a.name.len() <= 60 {
+                out.push_str(quoted(a.name))
+            } else {
+                push_encoded_words(mut out, a.name, name.len() + 2)
+            }
+            out.push_str("\r\n <${a.email}>")
+        }
+    }
+    out.push_str("\r\n")
+}
+
+/// A header of free text: as it is when it is short ASCII, folded at spaces when it is long, and
+/// in RFC 2047 words when it is not ASCII.
+priv fn put_text_header(mut out: std.bytes.Bytes, name: str, value: str) fails { Error } {
+    out.push_str(name)
+    out.push_str(": ")
+    if !is_ascii(value) || value.contains("=?") {
+        push_encoded_words(mut out, value, name.len() + 2)
+        out.push_str("\r\n")
+        return
+    }
+    let column = name.len() + 2
+    let words = value.split(" ")
+    for i in 0..words.len() {
+        let word = words[i]
+        if word.len() + 1 > MAX_LINE - name.len() - 2 { fail invalid("headers", "has a word in $name too long for a line") }
+        if i > 0 {
+            // A folded line must not be only spaces, so an empty word never starts one.
+            if column + 1 + word.len() > 76 && !word.is_empty() && !rest_is_empty(words, i) {
+                out.push_str("\r\n ")
+                column = 1
+            } else {
+                out.push_str(" ")
+                column += 1
+            }
+        }
+        out.push_str(word)
+        column += word.len()
+    }
+    out.push_str("\r\n")
+}
+
+priv fn rest_is_empty(words: Vec<str>, from: u64) -> bool {
+    for i in from..words.len() {
+        if !words[i].is_empty() { return false }
+    }
+    true
+}
+
+/// `=?utf-8?B?...?=` words of at most 75 characters, never splitting a character.
+priv fn push_encoded_words(mut out: std.bytes.Bytes, text: str, column: u64) {
+    let at: u64 = 0
+    // 45 bytes make 60 characters of base64, and 12 more go to the frame.
+    let room: u64 = if column > 30 { 21 } else { 33 }
+    while at < text.len() {
+        let end = text.floor_char_boundary(std.num.min<u64>(at + room, text.len()))
+        if at > 0 { out.push_str("\r\n ") }
+        out.push_str("=?utf-8?B?")
+        out.push_str(std.enc.base64_str(std.bytes.of_str(text[at..end]).view_of(), .Standard))
+        out.push_str("?=")
+        at = end
+        room = 45
+    }
+}
+
+priv fn is_ascii(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) > 126 { return false }
+    }
+    true
+}
+
+priv fn is_alphanumeric(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') }
+
+priv fn hex_pair(c: u8) -> str {
+    let digits = "0123456789ABCDEF"
+    let hi = (c / 16).to_u64()
+    let lo = (c % 16).to_u64()
+    "${digits[hi..hi + 1]}${digits[lo..lo + 1]}"
+}

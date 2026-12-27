@@ -1,0 +1,119 @@
+namespace mail.html
+
+fn html_of(source: str, values: [(str, str)]) -> str fails { mail.Error } { Template.parse(source)?.fill(values)?.html }
+
+fn reason(source: str, values: [(str, str)]) -> str {
+    match (try html_of(source, values)) {
+        .Ok(_) => "ok"
+        .Err(.Invalid { reason, .. }) => reason.clone()
+        .Err(_) => "other"
+    }
+}
+
+test "a page has both versions" {
+    let body = page([
+        heading("Welcome, <Ana>"),
+        text("Line one\nLine two"),
+        button("Open & go", "https://acme.com/?a=1&b=2"),
+        list(["one", "two"]),
+        divider(),
+        note("Bye"),
+    ], preview: "Your account")?
+    assert body.text == "Welcome, <Ana>\n\nLine one\nLine two\n\nOpen & go: https://acme.com/?a=1&b=2\n\n- one\n- two\n\n---\n\nBye"
+    assert body.html.contains("Welcome, &lt;Ana&gt;") && !body.html.contains("<Ana>")
+    assert body.html.contains("Line one<br>Line two")
+    assert body.html.contains("href=\"https://acme.com/?a=1&amp;b=2\"")
+    assert body.html.contains("Your account</div>")
+}
+
+test "refuses links that could run code" {
+    for bad_url in ["javascript:alert(1)", "/relative", "", "https://", "https://a.co/ b", "data:text/html,x", " https://a.co"] {
+        assert (try page([button("Go", bad_url)])) is .Err(.Invalid { .. })
+        assert (try page([image(bad_url, "", 100)])) is .Err(.Invalid { .. })
+    }
+    assert (try page([image("cid:logo", "Logo", 100)])) is .Ok(_)
+}
+
+test "refuses theme values that could break out" {
+    assert (try page([text("x")], theme: Theme { button: "red;}" })) is .Err(_)
+    assert (try page([text("x")], theme: Theme { font: "a\"><script>" })) is .Err(_)
+    assert (try page([text("x")], theme: Theme { lang: "en\"" })) is .Err(_)
+    assert (try page([])) is .Err(_)
+}
+
+test "raw html goes in as it is, with text made from it" {
+    let body = page([raw("<b>Hi</b> <a href=\"https://a.co\">there</a>")])?
+    assert body.html.contains("<b>Hi</b> <a href=\"https://a.co\">there</a>")
+    assert body.text == "Hi there (https://a.co)"
+}
+
+test "fills a template by where each field stands" {
+    let source = "<a href=\"{{url}}\" title=\"{{name}}\" style=\"color:{{color}}\">Hi {{ name }}</a>{{{footer}}}<img src='https://a.co/{{id}}.png'>"
+    let got = html_of(source, [("url", "https://a.co/?x=1&y=2"), ("name", "<A \"B\">"), ("color", "#19191b"), ("footer", "<hr>"), ("id", "a/b c")])?
+    assert got == "<a href=\"https://a.co/?x=1&amp;y=2\" title=\"${html.escape_attr("<A \"B\">")}\" style=\"color:#19191b\">Hi ${html.escape_text("<A \"B\">")}</a><hr><img src='https://a.co/a%2Fb%20c.png'>"
+    assert !got.contains("<A")
+}
+
+test "lists its fields once" {
+    assert Template.parse("{{a}} {{b}} {{a}}")?.with_text("{{a}} {{c}}")?.fields() == ["a", "b", "c"]
+}
+
+test "refuses a missing value and an unknown one" {
+    assert reason("Hi {{name}}", []) == "needs a value for {{name}}"
+    assert reason("Hi {{name}}", [("name", "A"), ("nmae", "B")]) == "has no field {{nmae}}"
+}
+
+test "refuses unsafe values" {
+    assert reason("<a href=\"{{u}}\">x</a>", [("u", "javascript:alert(1)")]).contains("whole https:")
+    assert reason("<a HREF = '{{u}}'>x</a>", [("u", "javascript:alert(1)")]).contains("whole https:")
+    assert reason("<p style=\"color:{{c}}\">x</p>", [("c", "red;background:url(x)")]).contains("plain CSS")
+}
+
+test "refuses fields it cannot make safe" {
+    for source in ["<a href={{u}}>x</a>", "<p {{u}}>x</p>", "<script>{{u}}</script>", "<p onclick=\"{{u}}\">x</p>", "<!-- {{u}} -->", "<p title=\"{{{u}}}\">x</p>", "{{u", "{{}}", "{{a b}}"] {
+        assert (try Template.parse(source)) is .Err(.Invalid { .. })
+    }
+}
+
+test "keeps style sheets and Outlook comments" {
+    let source = "<style>@media x{.a{color:red}}</style><!--[if mso]><v:rect href=\"{{u}}\"></v:rect><![endif]--><!--[if !mso]><!--><p>{{n}}</p><!--<![endif]-->"
+    let got = html_of(source, [("u", "https://a.co"), ("n", "A&B")])?
+    assert got == source.replace("{{u}}", "https://a.co").replace("{{n}}", "A&amp;B")
+}
+
+test "a filled value never opens a tag or closes a quote" (seed: u64, mut t: std.Tape) {
+    let parts = ["<", ">", "\"", "'", "&", "{{x}}", "a", " ", "\n", "-->", "ż", "javascript:"]
+    let value: str = ""
+    for _ in 0..t.pick(20) { value.push(parts[t.pick(parts.len())]) }
+    let got = html_of("<p title=\"{{x}}\">{{x}}</p>", [("x", value.clone())])?
+    let marked = html_of("<p title=\"{{x}}\">|{{x}}</p>", [("x", value.clone())])?
+    let title = got["<p title=\"".len()..marked.find("\">|")?].clone()
+    let words = got[title.len() + "<p title=\"\">".len()..got.len() - "</p>".len()].clone().replace("<br>", "")
+    assert !title.contains("\"") && !title.contains("<")
+    assert !words.contains("<") && !words.contains(">")
+}
+
+test "uses the text version it is given" {
+    let body = Template.parse("<p>{{name}}</p>")?.with_text("Hi {{name}}!")?.fill([("name", "A & B")])?
+    assert body == mail.Body { html: "<p>A &amp; B</p>", text: "Hi A & B!" }
+}
+
+test "makes text from html" {
+    assert to_text("<html><head><title>T</title><style>p{}</style></head><body><h1>Hi</h1><p>One\n  two<br>three</p><ul><li>a</li><li>b</li></ul><!-- no --><p><a href='https://a.co'>https://a.co</a> &amp; <img alt=\"Logo\"></p></body></html>")
+        == "Hi\n\nOne two\nthree\n\n- a\n- b\n\nhttps://a.co & [Logo]"
+}
+
+test "making text never fails" (seed: u64, mut t: std.Tape) {
+    let parts = ["<", ">", "\"", "'", "a", "=", " ", "/", "<a href=", "</a>", "<!--", "<style>", "&amp;", "<p", "ż", "<img alt="]
+    let source: str = ""
+    for _ in 0..t.pick(40) { source.push(parts[t.pick(parts.len())]) }
+    let _ = try Template.parse(source)
+    assert !to_text(source).contains("\n\n\n")
+}
+
+test "long words wrap and raw html gets the theme's color" {
+    let html = page([raw("<p>Hi</p>")])?.html
+    assert html.split("table-layout:fixed").len() == 3
+    assert html.contains("class=\"m-text\" style=\"padding:0 0 0px;")
+    assert html.contains("color:#19191b;overflow-wrap:break-word;word-break:break-word;\"><p>Hi</p>")
+}

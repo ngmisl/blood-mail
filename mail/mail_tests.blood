@@ -1,0 +1,174 @@
+namespace mail
+
+fn sample() -> Message {
+    Message.new("Acme <hi@acme.com>", "Ana <ana@example.com>", "Welcome").with_text("Hello")
+}
+
+fn field_of(m: Message) -> str {
+    match (try check(m)) {
+        .Ok(_) => "ok"
+        .Err(.Invalid { field, .. }) => field.clone()
+        .Err(_) => "other"
+    }
+}
+
+/// `encode` at a fixed time and name, as text.
+fn encoded(m: Message) -> str fails { Error, std.Malformed } {
+    let at = std.time.parse_rfc3339("2026-12-27T09:05:03Z")?
+    std.text.from_utf8(encode(m, "abc123", at)?)?
+}
+
+test "reads addresses with and without a name" {
+    assert Address.new(" ana@example.com ") == Address { email: "ana@example.com" }
+    assert Address.new("Ana K <ana@example.com>") == Address { email: "ana@example.com", name: "Ana K" }
+    assert Address.new("\"K, Ana\" <ana@example.com>").name == "K, Ana"
+    assert Address.named("K, \"A\"", "a@b.co").display() == "\"K, \\\"A\\\"\" <a@b.co>"
+    assert Address.new("a@b.co").display() == "a@b.co"
+}
+
+test "accepts a plain message" { assert field_of(sample()) == "ok" }
+
+test "refuses bad addresses" {
+    for bad in ["", "ana", "@b.co", "a@", "a@b@c.co", "a b@c.co", "a@b..co", "a@.co", "a@b.co.", "ż@b.co", "a@b.co\r\nBcc: x@y.z", "a,b@c.co"] {
+        assert field_of(sample().add_cc(bad)) == "cc"
+    }
+}
+
+test "refuses header injection" {
+    let m = sample()
+    m.subject = "Hi\r\nBcc: spy@evil.com"
+    assert field_of(m) == "subject"
+    let named = sample()
+    named.from = Address.named("A\nB", "a@b.co")
+    assert field_of(named) == "from"
+    assert field_of(sample().with_header("X-A", "1\r\nBcc: spy@evil.com")) == "headers"
+    assert field_of(sample().with_header("X A", "1")) == "headers"
+    assert field_of(sample().with_header("BCC", "spy@evil.com")) == "headers"
+    assert field_of(sample().with_idempotency_key("a\nb")) == "idempotency_key"
+}
+
+test "refuses what is missing" {
+    let empty = Message.new("a@b.co", "c@d.co", "Hi")
+    assert field_of(empty) == "text"
+    let nobody = sample()
+    nobody.to = []
+    assert field_of(nobody) == "to"
+    let untitled = sample()
+    untitled.subject = "  "
+    assert field_of(untitled) == "subject"
+}
+
+test "refuses attachments that could mislead" {
+    let data = std.bytes.of_str("x")
+    assert field_of(sample().attach(Attachment.new("../a.txt", "text/plain", data))) == "attachments"
+    assert field_of(sample().attach(Attachment.new("a.txt", "text", data))) == "attachments"
+    assert field_of(sample().attach(Attachment.new("a.txt", "text/plain\r\nX: y", data))) == "attachments"
+    assert field_of(sample().attach(Attachment.inline("a>b", "a.png", "image/png", data))) == "attachments"
+    assert field_of(sample().attach(Attachment.new("a.txt", "text/plain", data))) == "ok"
+}
+
+test "encodes a text message exactly" {
+    assert encoded(sample())? == "Date: Sun, 27 Dec 2026 09:05:03 +0000\r\nFrom: \"Acme\"\r\n <hi@acme.com>\r\nTo: \"Ana\"\r\n <ana@example.com>\r\nSubject: Welcome\r\nMessage-ID: <abc123@acme.com>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nHello\r\n"
+}
+
+test "never writes bcc or tags" {
+    let raw = encoded(sample().add_bcc("spy@example.com").with_tag("kind", "secret-tag"))?
+    assert !raw.contains("spy@") && !raw.contains("secret-tag") && !raw.lower().contains("bcc")
+}
+
+test "nests mixed, related and alternative" {
+    let m = sample()
+        .with_html("<img src=\"cid:logo\">")
+        .attach(Attachment.inline("logo", "logo.png", "image/png", [1u8, 2u8, 3u8]))
+        .attach(Attachment.new("zażółć.txt", "text/plain", std.bytes.of_str("file")))
+    let raw = encoded(m)?
+    let mixed = raw.find("multipart/mixed")?
+    let related = raw.find("multipart/related")?
+    let alternative = raw.find("multipart/alternative")?
+    assert mixed < related && related < alternative
+    assert raw.contains("Content-ID: <logo>") && raw.contains("AQID")
+    assert raw.contains("filename*0*=utf-8''za%C5%BC%C3%B3%C5%82%C4%87.txt")
+    assert raw.ends_with("--=_mixed_abc123--\r\n")
+}
+
+test "encodes a subject that is not ASCII" {
+    let m = sample()
+    m.subject = "Zażółć"
+    assert encoded(m)?.contains("Subject: =?utf-8?B?WmHFvMOzxYLEhw==?=\r\n")
+}
+
+test "every line is ASCII, short and free of leading dots" (seed: u64, mut t: std.Tape) {
+    let parts = ["a", " ", ".", "=", "\n", "\r\n", "ż", "🎉", "\t", "longerword", "..", "=?"]
+    let text: str = "x"
+    for _ in 0..t.pick(300) { text.push(parts[t.pick(parts.len())]) }
+    let m = sample().with_text(text).with_html(text)
+    m.subject = "s${text.replace("\r", "").replace("\n", "").replace("\t", "")}"
+    m.from = Address.named(m.subject, "a@b.co")
+    let raw = encoded(m)?
+    for line in raw.split("\r\n") {
+        assert line.len() <= 998 && !line.starts_with(".")
+        assert !line.contains("\n") && !line.contains("\r") && is_ascii(line)
+    }
+}
+
+test "memory keeps what was sent" {
+    provide { Mailer.Memory } {
+        assert Mailer.send(sample())? == Receipt { provider: "memory", id: "memory-1" }
+        assert Outbox.sent() == [sample()]
+        Outbox.clear()
+        assert Outbox.sent().is_empty()
+    }
+}
+
+test "redirect hides the real recipients" {
+    provide { Mailer.Memory, Mailer.Redirect("dev@acme.com") } {
+        let _ = Mailer.send(sample().add_cc("boss@example.com").add_bcc("spy@example.com"))?
+        let got = Outbox.sent()[0].clone()
+        assert got.recipients() == ["dev@acme.com"]
+        assert got.subject == "[for ana@example.com, boss@example.com, spy@example.com] Welcome"
+    }
+}
+
+/// Counts sends and fails the first `failures` with `error`.
+service Count { fn count() -> u64 }
+
+layer Flaky(failures: u64, error: Error): Mailer, Count {
+    let calls: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn send(message: Message) -> Receipt fails { Error } {
+        if calls.fetch_add(1, .Relaxed) < failures { fail error.clone() }
+        Receipt { provider: "flaky", id: message.subject.clone() }
+    }
+    fn count() -> u64 { calls.load(.Relaxed) }
+}
+
+test "retries what was not sent" {
+    let busy = Error.Unavailable { detail: "busy", retry_after_ms: 0 }
+    provide { std.sys.Clock.Test, Flaky(2, busy), Mailer.Retry(RetryPolicy {}) } {
+        assert Mailer.send(sample())?.id == "Welcome"
+        assert Count.count() == 3
+    }
+}
+
+test "gives up after the last attempt" {
+    let busy = Error.Unavailable { detail: "busy", retry_after_ms: 0 }
+    provide { std.sys.Clock.Test, Flaky(9, busy), Mailer.Retry(RetryPolicy { attempts: 2 }) } {
+        assert (try Mailer.send(sample())) == .Err(busy.clone())
+        assert Count.count() == 2
+    }
+}
+
+test "never retries a message that may have been sent" {
+    let lost = Error.Unknown { detail: "timeout" }
+    provide { std.sys.Clock.Test, Flaky(1, lost), Mailer.Retry(RetryPolicy {}) } {
+        assert (try Mailer.send(sample())) == .Err(lost.clone())
+        assert Count.count() == 1
+    }
+}
+
+test "does not wait longer than allowed" {
+    let later = Error.Unavailable { detail: "later", retry_after_ms: 60_000 }
+    provide { std.sys.Clock.Test, Flaky(1, later), Mailer.Retry(RetryPolicy {}) } {
+        assert (try Mailer.send(sample())) == .Err(later.clone())
+        assert Count.count() == 1
+    }
+}

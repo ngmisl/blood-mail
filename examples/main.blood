@@ -1,0 +1,65 @@
+/// A welcome message, sent by SMTP or Resend, whichever has settings in the environment:
+///
+/// - `MAIL_FROM`, `MAIL_TO`
+/// - `SMTP_HOST`, and if needed `SMTP_PORT`, `SMTP_SECURITY` (`tls`, `starttls` or `plain`),
+///   `SMTP_USER`, `SMTP_PASSWORD` and `SMTP_CA_FILE`
+/// - `RESEND_API_KEY`
+///
+/// With neither, it prints the HTML and sends nothing.
+namespace examples
+
+pub fn welcome(name: str) -> mail.Body fails { mail.Error } {
+    mail.html.page([
+        mail.html.heading("Welcome, $name"),
+        mail.html.text("Your account is ready. Confirm your address to start sending."),
+        mail.html.button("Confirm address", "https://example.com/confirm?id=42"),
+        mail.html.divider(),
+        mail.html.note("If you did not sign up, you can ignore this message."),
+    ], preview: "Confirm your address to start sending.")?
+}
+
+/// Your own HTML, with fields to fill.
+pub fn invoice(number: str, total: str) -> mail.Body fails { mail.Error } {
+    let t = mail.html.Template.parse("<h1>Invoice {{number}}</h1><p>Total: <b>{{total}}</b></p>")?
+    t.fill([("number", number.clone()), ("total", total.clone())])?
+}
+
+priv fn setting(name: str) -> str needs { std.sys.Env } { std.os.env(name) ?? "" }
+
+priv fn smtp_config() -> mail.smtp.Config needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let c = mail.smtp.server(setting("SMTP_HOST")).with_login(setting("SMTP_USER"), setting("SMTP_PASSWORD"))
+    let port = std.num.parse_u64(setting("SMTP_PORT")) ?? 0
+    c = match setting("SMTP_SECURITY") {
+        "starttls" => c.with_starttls()
+        "plain" => c.with_plain(25)
+        _ => c
+    }
+    if port > 0 && port < 65_536 { c = c.with_port(port.to_u16()) }
+    let ca = setting("SMTP_CA_FILE")
+    if !ca.is_empty() { c = c.with_ca_pem(std.sys.Fs.read_text(ca)?) }
+    c
+}
+
+priv fn send_welcome(message: mail.Message) needs { mail.Mailer, std.sys.Stdio } fails { std.sys.IoError } {
+    match (try mail.Mailer.send(message)) {
+        .Ok(receipt) => std.sys.Stdio.write_out("sent by ${receipt.provider}: ${receipt.id}\n")?
+        .Err(e) => std.sys.Stdio.write_out("not confirmed: $e\n")?
+    }
+}
+
+pub fn main() fails { mail.Error, std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let body = welcome("Ana")?
+        let message = mail.Message.new(setting("MAIL_FROM"), setting("MAIL_TO"), "Welcome to Acme").with_body(body)
+        let key = setting("RESEND_API_KEY")
+        if !setting("SMTP_HOST").is_empty() {
+            provide { mail.smtp.Smtp(smtp_config()?) } { send_welcome(message)? }
+        } else if !key.is_empty() {
+            provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), mail.api.Api(mail.api.resend(key)) } {
+                send_welcome(message)?
+            }
+        } else {
+            std.sys.Stdio.write_out(body.html)?
+        }
+    }
+}

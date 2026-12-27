@@ -1,0 +1,103 @@
+namespace mail
+
+/// What a provider answered. It means the message was accepted, not that it arrived.
+@derive(Eq, Show)
+pub struct Receipt {
+    /// Who took it, such as `resend`.
+    pub provider: str
+    /// The provider's id for the message, for its dashboard and webhooks.
+    pub id: str
+}
+
+/// Sends messages. Write code against this, and choose the provider once, in `main`.
+pub shareable service Mailer {
+    fn send(message: Message) -> Receipt fails { Error }
+}
+
+/// What `Mailer.Memory` was given.
+pub shareable service Outbox {
+    /// Every message, oldest first.
+    fn sent() -> Vec<Message>
+    fn clear()
+}
+
+/// Keeps messages instead of sending them. For tests and local development.
+pub layer Mailer.Memory: Mailer, Outbox {
+    let kept: std.sync.Mutex<Vec<Message>> = no_messages()
+
+    fn send(message: Message) -> Receipt fails { Error } {
+        check(message)?
+        let n = kept.with({ mut k =>
+            k.push(message.clone())
+            k.len()
+        })
+        Receipt { provider: "memory", id: "memory-$n" }
+    }
+    fn sent() -> Vec<Message> { kept.with({ mut k => k.clone() }) }
+    fn clear() { kept.with({ mut k => k.clear() }) }
+}
+
+priv fn no_messages() -> std.sync.Mutex<Vec<Message>> { std.sync.Mutex.new([]) }
+
+/// Fails every send with `error`, to test what your code does then.
+pub layer Mailer.Failing(error: Error): Mailer {
+    fn send(message: Message) -> Receipt fails { Error } {
+        check(message)?
+        fail error.clone()
+    }
+}
+
+/// Sends everything to `inbox` instead of the real recipients, for a staging server. The subject
+/// says who would have got it.
+pub layer Mailer.Redirect(inbox: str): Mailer needs { Mailer } {
+    fn send(message: Message) -> Receipt fails { Error } {
+        check(message)?
+        Mailer.send(redirected(message, inbox))?
+    }
+}
+
+priv fn redirected(message: Message, inbox: str) -> Message {
+    let m = message.clone()
+    m.subject = "[for ${std.text.join(message.recipients(), ", ")}] ${message.subject}"
+    m.to = [Address.new(inbox)]
+    m.cc = []
+    m.bcc = []
+    m
+}
+
+/// How `Mailer.Retry` waits: `first_ms`, then twice as long each time, up to `max_ms`.
+@derive(Copy, Eq, Show)
+pub struct RetryPolicy {
+    /// Sends in all, so 1 never tries again.
+    pub attempts: u32 = 3
+    pub first_ms: u64 = 500
+    pub max_ms: u64 = 30_000
+}
+
+/// Tries again after `Unavailable`, when the message certainly did not go. Never after `Unknown`,
+/// because the message may be on its way.
+pub layer Mailer.Retry(policy: RetryPolicy): Mailer needs { Mailer, std.sys.Clock } {
+    fn send(message: Message) -> Receipt fails { Error } {
+        send_with_retry(message, policy)?
+    }
+}
+
+priv fn send_with_retry(message: Message, policy: RetryPolicy) -> Receipt needs { Mailer, std.sys.Clock } fails { Error } {
+    let wait = policy.first_ms
+    let tried: u32 = 1
+    while true {
+        match (try Mailer.send(message)) {
+            .Ok(receipt) => return receipt
+            .Err(e) => {
+                let .Unavailable { retry_after_ms, .. } = e else { fail e }
+                // A server that asks for longer than we may wait gets no second try.
+                if tried >= policy.attempts || retry_after_ms > policy.max_ms { fail e }
+                let pause = std.num.min<u64>(std.num.max<u64>(wait, retry_after_ms), policy.max_ms)
+                std.sys.Clock.sleep(std.time.millis(pause.to_i64()))
+            }
+        }
+        tried += 1
+        wait = std.num.min<u64>(wait * 2, policy.max_ms)
+    }
+    fail Error.Unavailable { detail: "no attempt was allowed", retry_after_ms: 0 }
+}

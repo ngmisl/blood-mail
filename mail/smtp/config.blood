@@ -1,0 +1,84 @@
+/// Your own SMTP server, or a provider's: `provide { mail.smtp.Smtp(config) } { .. }`.
+namespace mail.smtp
+
+@derive(Copy, Eq, Show)
+pub enum Security {
+    /// TLS from the first byte, usually on port 465.
+    Tls
+    /// Starts plain and switches to TLS before anything private, usually on port 587. A server
+    /// that does not offer the switch gets nothing.
+    StartTls
+    /// No TLS. For a server on this machine, such as a development inbox.
+    Plain
+}
+
+/// How to reach a server. The password prints as `***`.
+@derive(Show)
+pub struct Config {
+    pub host: str
+    pub port: u16 = 465
+    pub security: Security = .Tls
+    pub user: str = ""
+    priv password: std.Redacted<str>
+    /// The longest one send may take, except the system's own time to look up the address.
+    pub timeout_ms: u64 = 30_000
+    /// How this machine introduces itself to the server.
+    pub hello: str = "[127.0.0.1]"
+    /// Certificates to trust instead of the system's, for a server with a private authority.
+    pub ca_pem: str = ""
+}
+
+/// A server that speaks TLS on port 465.
+pub fn server(host: str) -> Config { Config { host: host.clone(), password: std.Redacted.new("") } }
+
+pub fn Config.with_login(move c: Config, user: str, password: str) -> Config {
+    c.user = user.clone()
+    c.password = std.Redacted.new(password.clone())
+    c
+}
+
+pub fn Config.with_starttls(move c: Config, port: u16 = 587) -> Config {
+    c.security = .StartTls
+    c.port = port
+    c
+}
+
+pub fn Config.with_port(move c: Config, port: u16) -> Config {
+    c.port = port
+    c
+}
+
+/// No TLS. Logging in this way only works with a server on this machine.
+pub fn Config.with_plain(move c: Config, port: u16) -> Config {
+    c.security = .Plain
+    c.port = port
+    c
+}
+
+pub fn Config.with_ca_pem(move c: Config, pem: str) -> Config {
+    c.ca_pem = pem.clone()
+    c
+}
+
+pub fn Config.with_timeout_ms(move c: Config, ms: u64) -> Config {
+    c.timeout_ms = ms
+    c
+}
+
+priv fn check_config(c: Config) fails { mail.Error } {
+    if c.host.is_empty() { fail refused("the SMTP host is empty") }
+    for text in [c.host.clone(), c.hello.clone()] {
+        for i in 0..text.len() {
+            if text.byte(i) <= ' ' || text.byte(i) > 126 { fail refused("the SMTP host or hello has a character it cannot have") }
+        }
+    }
+    if c.user.contains("\0") || c.password.expose().contains("\0") { fail refused("the SMTP login has a zero byte") }
+    let local = c.host == "localhost" || c.host == "::1"
+        // A name such as 127.example.com is somewhere else.
+        || (c.host.starts_with("127.") && (try std.sys.IpAddr.parse(c.host)) is .Ok(_))
+    if c.security == Security.Plain && !c.user.is_empty() && !local {
+        fail refused("a password must not go to ${c.host} without TLS")
+    }
+}
+
+priv fn refused(detail: str) -> mail.Error { mail.Error.Rejected { status: 0, detail: detail.clone() } }

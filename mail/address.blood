@@ -1,0 +1,73 @@
+namespace mail
+
+/// Who a message is from or to.
+@derive(Eq, Show)
+pub struct Address {
+    pub email: str
+    pub name: str = ""
+}
+
+/// Reads `ana@example.com` or `Ana <ana@example.com>`.
+///
+/// It never fails: `check`, which every mailer runs before sending, refuses a bad address.
+pub fn Address.new(text: str) -> Address {
+    let s: view str = text.trim()
+    if !s.ends_with(">") { return Address { email: s.to_owned() } }
+    let open = s.find("<") ?? return Address { email: s.to_owned() }
+    let name: str = s[0..open].trim()
+    if name.len() >= 2 && name.starts_with("\"") && name.ends_with("\"") {
+        name = name[1..name.len() - 1].clone()
+    }
+    Address { email: s[open + 1..s.len() - 1].trim(), name }
+}
+
+pub fn Address.named(name: str, email: str) -> Address {
+    Address { email: email.clone(), name: name.clone() }
+}
+
+/// `"Ana" <ana@example.com>`, as JSON APIs take it: names keep their characters unencoded.
+pub fn Address.display(a: Address) -> str {
+    if a.name.is_empty() { return a.email.clone() }
+    "${quoted(a.name)} <${a.email}>"
+}
+
+/// The part after `@`, or `localhost`.
+pub fn Address.domain(a: Address) -> str {
+    let at = a.email.find("@") ?? return "localhost"
+    a.email[at + 1..a.email.len()].clone()
+}
+
+/// `name` as an RFC 5322 quoted string.
+priv fn quoted(name: str) -> str {
+    let out: str = "\""
+    out.push(name.replace("\\", "\\\\").replace("\"", "\\\""))
+    out.push("\"")
+    out
+}
+
+/// Why `email` cannot be used, if it cannot. Quoted local parts and non-ASCII are refused:
+/// write an international domain as `xn--...`.
+priv fn email_problem(email: str) -> Option<str> {
+    if email.is_empty() { return .Some("is empty") }
+    if email.len() > 254 { return .Some("is longer than 254 characters") }
+    let ats: u64 = 0
+    let at: u64 = 0
+    for i in 0..email.len() {
+        let c = email.byte(i)
+        if c <= ' ' || c == 127 { return .Some("has a space or a control character") }
+        if c > 127 { return .Some("has a character that is not ASCII") }
+        if c == '@' {
+            ats += 1
+            at = i
+        }
+        if c == '<' || c == '>' || c == '(' || c == ')' || c == ',' || c == ';' || c == ':' || c == '"' || c == '\\' || c == '[' || c == ']' {
+            return .Some("has a character that is not allowed")
+        }
+    }
+    if ats != 1 || at == 0 || at + 1 == email.len() { return .Some("is not of the form name@domain") }
+    if at > 64 { return .Some("has more than 64 characters before @") }
+    if email[at + 1..email.len()].starts_with(".") || email.ends_with(".") || email.contains("..") {
+        return .Some("has a misplaced dot")
+    }
+    .None
+}

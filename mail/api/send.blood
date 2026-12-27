@@ -1,0 +1,238 @@
+namespace mail.api
+
+/// Sends each message through `provider`.
+pub layer Api(provider: Provider): mail.Mailer needs { http.Client, std.sys.Clock, std.sys.Random } {
+    fn send(message: mail.Message) -> mail.Receipt fails { mail.Error } { deliver(provider, message)? }
+}
+
+/// Sends through `provider` what the mailer before it certainly did not send:
+///
+///     provide { Api(resend(a)), Backup(postmark(b)) } { .. }
+///
+/// After `Unknown` it does nothing, because the message may be on its way already.
+pub layer Backup(provider: Provider): mail.Mailer needs { mail.Mailer, http.Client, std.sys.Clock, std.sys.Random } {
+    fn send(message: mail.Message) -> mail.Receipt fails { mail.Error } {
+        // Refused first, so that a message only one of the two can carry fails in tests and not
+        // on the day the backup is needed.
+        provider.check(message)?
+        match (try mail.Mailer.send(message)) {
+            .Ok(receipt) => receipt
+            .Err(e) => {
+                if e is .Invalid { .. } || !e.not_sent() { fail e }
+                deliver(provider, message)?
+            }
+        }
+    }
+}
+
+priv fn deliver(p: Provider, m: mail.Message) -> mail.Receipt needs { http.Client, std.sys.Clock, std.sys.Random } fails { mail.Error } {
+    p.check(m)?
+    let request = request_for(p, m, random_name()?, std.sys.Clock.wall())?
+    match (try http.Client.execute(request)) {
+        .Ok(response) => read_answer(p, response)?
+        .Err(e) => fail lost(p, e)
+    }
+}
+
+priv fn random_name() -> str needs { std.sys.Random } fails { mail.Error } {
+    let bytes = try { std.sys.Random.bytes(16)? } catch {
+        std.os.Errno { .. } => fail mail.Error.Unavailable { detail: "the system gave no random bytes", retry_after_ms: 0 }
+    }
+    std.enc.hex_str(bytes.view_of())
+}
+
+/// The request that sends `m`. Pure, so that tests can compare it.
+priv fn request_for(p: Provider, m: mail.Message, unique: str, now: std.time.Timestamp) -> http.ClientRequest fails { mail.Error } {
+    let body = if p.kind is .Ses { ses_body(m, unique, now)? } else { body_for(p.kind, m) }
+    try { with_login(p, m, body, now)?.with_header("Accept", "application/json")? } catch {
+        // The bad value is a key, so it stays out of the message.
+        _ => fail mail.Error.Rejected { status: 0, detail: "the ${p.name()} key is empty or has a character a key cannot have" }
+    }
+}
+
+priv fn body_for(kind: Kind, m: mail.Message) -> str {
+    match kind {
+        .Brevo => brevo_body(m)
+        .MailerSend => mailersend_body(m)
+        .Mailjet => mailjet_body(m)
+        .MailPace => mailpace_body(m)
+        .Mailtrap => mailtrap_body(m)
+        .Postmark => postmark_body(m)
+        .Resend => resend_body(m)
+        .SendGrid => sendgrid_body(m)
+        .Ses => ""
+        .Smtp2go => smtp2go_body(m)
+        .ZeptoMail => zeptomail_body(m)
+    }
+}
+
+/// The request to the provider's address, carrying its login the way it wants it.
+priv fn with_login(p: Provider, m: mail.Message, body: str, now: std.time.Timestamp) -> http.ClientRequest fails { http.InvalidHeader } {
+    let key: view str = p.key.expose()
+    match p.kind {
+        .Brevo => post(p, "/v3/smtp/email", body).with_header("api-key", key)?
+        .MailerSend => post(p, "/v1/email", body).with_bearer(key)?
+        .Mailjet => post(p, "/v3.1/send", body).with_header("Authorization", basic(key, p.secret.expose()))?
+        .MailPace => post(p, "/api/v1/send", body).with_header("MailPace-Server-Token", key)?
+        .Mailtrap => post(p, "/api/send", body).with_bearer(key)?
+        .Postmark => post(p, "/email", body).with_header("X-Postmark-Server-Token", key)?
+        .Resend => {
+            let r = post(p, "/emails", body).with_bearer(key)?
+            if m.idempotency_key.is_empty() { r } else { r.with_header("Idempotency-Key", m.idempotency_key)? }
+        }
+        .SendGrid => post(p, "/v3/mail/send", body).with_bearer(key)?
+        .Ses => signed(p, post(p, SES_PATH, body), body, now)?
+        .Smtp2go => post(p, "/v3/email/send", body).with_header("X-Smtp2go-Api-Key", key)?
+        .ZeptoMail => {
+            // Zoho's console shows the token with its prefix, so take it either way.
+            let prefix = "Zoho-enczapikey "
+            let value = if key.starts_with(prefix) { key.to_owned() } else { "$prefix$key" }
+            post(p, "/v1.1/email", body).with_header("Authorization", value)?
+        }
+    }
+}
+
+priv fn post(p: Provider, path: str, body: str) -> http.ClientRequest {
+    let ms = p.timeout_ms
+    http.ClientRequest.post("${p.base}$path")
+        .with_json_body(body)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: std.num.min<u64>(ms, 10_000),
+            headers_ms: ms,
+            total_ms: ms,
+            idle_ms: ms,
+        })
+        .with_max_response_bytes(1_048_576)
+}
+
+priv fn basic(user: str, password: str) -> str {
+    "Basic ${std.enc.base64_str(std.bytes.of_str("$user:$password").view_of(), .Standard)}"
+}
+
+/// Sorts a failed exchange by whether the provider can have the message.
+priv fn lost(p: Provider, e: http.ClientError) -> mail.Error {
+    let name = p.name()
+    match e {
+        .Response { status, body, headers, .. } => {
+            if status >= 200 && status < 300 { return .Unknown("$name accepted the request, but its answer was cut off") }
+            refusal(p, status, body.view_of(), http.ClientResponse { status, headers: headers.clone() }.retry_after_secs())
+        }
+        .Request { kind, .. } => match kind {
+            .Connect { .. } => unavailable("could not connect to $name")
+            .Dns { .. } => unavailable("could not find the address of $name")
+            .Timeout(phase) => {
+                if phase is .Connect { unavailable("could not connect to $name in time") } else { .Unknown("$name did not answer in time") }
+            }
+            .Tls { kind, .. } => match kind {
+                // The session was open, so the request may have gone through it.
+                .Protocol | .Closed => .Unknown("the TLS session with $name broke")
+                _ => unavailable("could not open a TLS session with $name ($kind)")
+            }
+            .InvalidUrl { .. } | .InvalidHeader { .. } | .Insecure | .PrivateAddress { .. } => {
+                .Rejected { status: 0, detail: "the address of $name cannot be used: ${p.base}" }
+            }
+            _ => .Unknown("the connection to $name broke")
+        }
+    }
+}
+
+priv fn unavailable(detail: str) -> mail.Error { .Unavailable { detail: detail.clone(), retry_after_ms: 0 } }
+
+/// What a status outside 200 to 299 means. A 5xx can come after the message was queued.
+priv fn refusal(p: Provider, status: u16, body: [u8], retry_after_secs: Option<u64>) -> mail.Error {
+    let detail = "${p.name()} answered $status${explained(body)}"
+    if status == 429 {
+        return .Unavailable { detail, retry_after_ms: std.u64.saturating_mul(retry_after_secs ?? 0, 1000) }
+    }
+    if status >= 500 || status == 408 || status == 409 { return .Unknown(detail) }
+    .Rejected { status, detail }
+}
+
+/// The provider's own words, shortened.
+priv fn explained(body: [u8]) -> str {
+    let text = std.text.from_utf8_slice(body) ?? return ""
+    let said = said_in(std.json.Value.parse(text) ?? .Null) ?? text.trim()
+    if said.is_empty() { return "" }
+    let end = said.floor_char_boundary(std.num.min<u64>(said.len(), 300))
+    ": ${said[0..end]}"
+}
+
+/// The first message found where these APIs put one.
+priv fn said_in(v: std.json.Value) -> Option<str> {
+    for key in ["message", "Message", "ErrorMessage", "error", "errors", "Errors", "data", "Messages", "details"] {
+        if v.get_view(key) is .Some(found) {
+            if found.as_str() is .Some(s) { return .Some(s) }
+            if found.at_view(0) is .Some(first) {
+                if first.as_str() is .Some(s) { return .Some(s) }
+                if said_in(first) is .Some(s) { return .Some(s) }
+            }
+            if found.is_object() {
+                if said_in(found) is .Some(s) { return .Some(s) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn read_answer(p: Provider, r: http.ClientResponse) -> mail.Receipt fails { mail.Error } {
+    if !r.is_ok() { fail refusal(p, r.status, r.bytes(), r.retry_after_secs()) }
+    let v = std.json.Value.parse_bytes(r.bytes()) ?? .Null
+    let id: str = match p.kind {
+        .Brevo => string_at(v, "messageId")
+        .MailerSend => r.header("x-message-id") ?? ""
+        .SendGrid => r.header("X-Message-Id") ?? ""
+        .Ses => string_at(v, "MessageId")
+        .Resend | .MailPace => string_at(v, "id")
+        .ZeptoMail => string_at(v, "request_id")
+        // The rest can say no with a 200.
+        .Postmark => {
+            if number_at(v, "ErrorCode") != 0 { fail refused_inside(p, r) }
+            string_at(v, "MessageID")
+        }
+        .Mailtrap => {
+            if v.get_view("success") is .Some(ok) {
+                if ok.as_bool() == .Some(false) { fail refused_inside(p, r) }
+            }
+            match v.get_view("message_ids") {
+                .Some(ids) => match ids.at_view(0) { .Some(first) => first.as_str() ?? "", .None => "" }
+                .None => ""
+            }
+        }
+        .Smtp2go => {
+            let .Some(data) = v.get_view("data") else { fail unclear(p) }
+            if number_at(data, "failed") > 0 { fail refused_inside(p, r) }
+            let id = string_at(data, "email_id")
+            if id.is_empty() { fail refused_inside(p, r) }
+            id
+        }
+        .Mailjet => {
+            let .Some(messages) = v.get_view("Messages") else { fail unclear(p) }
+            let .Some(first) = messages.at_view(0) else { fail unclear(p) }
+            if string_at(first, "Status") != "success" { fail refused_inside(p, r) }
+            match first.get_view("To") {
+                .Some(to) => match to.at_view(0) { .Some(one) => string_at(one, "MessageUUID"), .None => "" }
+                .None => ""
+            }
+        }
+    }
+    mail.Receipt { provider: p.name(), id }
+}
+
+priv fn refused_inside(p: Provider, r: http.ClientResponse) -> mail.Error {
+    .Rejected { status: r.status, detail: "${p.name()} refused it${explained(r.bytes())}" }
+}
+
+priv fn unclear(p: Provider) -> mail.Error { .Unknown("${p.name()} gave an answer that could not be read") }
+
+/// The text or number at `key`, or nothing.
+priv fn string_at(v: std.json.Value, key: str) -> str {
+    let .Some(found) = v.get_view(key) else { return "" }
+    if found.as_str() is .Some(s) { return s }
+    if found.as_u64() is .Some(n) { return "$n" }
+    ""
+}
+
+priv fn number_at(v: std.json.Value, key: str) -> u64 {
+    let .Some(found) = v.get_view(key) else { return 0 }
+    found.as_u64() ?? 0
+}

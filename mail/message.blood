@@ -1,0 +1,145 @@
+/// Email for Blood: one `Message`, one `Mailer` service, and layers that send it.
+namespace mail
+
+/// A file sent with a message.
+@derive(Eq, Show)
+pub struct Attachment {
+    pub name: str
+    pub content_type: str
+    pub data: Vec<u8>
+    /// Set for a picture the HTML shows with `<img src="cid:...">`. Empty for a plain file.
+    pub content_id: str = ""
+}
+
+pub fn Attachment.new(name: str, content_type: str, data: [u8]) -> Attachment {
+    Attachment { name: name.clone(), content_type: content_type.clone(), data: data.to_vec() }
+}
+
+/// A picture shown inside the HTML as `cid:<content_id>`.
+pub fn Attachment.inline(content_id: str, name: str, content_type: str, data: [u8]) -> Attachment {
+    Attachment { content_id: content_id.clone(), ..Attachment.new(name, content_type, data) }
+}
+
+pub fn Attachment.is_inline(a: Attachment) -> bool { !a.content_id.is_empty() }
+
+@derive(Eq, Show)
+pub struct Header {
+    pub name: str
+    pub value: str
+}
+
+/// A label for the provider's dashboard and webhooks.
+@derive(Eq, Show)
+pub struct Tag {
+    pub name: str
+    pub value: str
+}
+
+/// An email. It needs `from`, a recipient, a subject, and `text`, `html` or both.
+@derive(Eq, Show)
+pub struct Message {
+    pub from: Address
+    pub to: Vec<Address>
+    pub cc: Vec<Address> = []
+    /// Never written into the message itself.
+    pub bcc: Vec<Address> = []
+    pub reply_to: Vec<Address> = []
+    pub subject: str
+    pub text: str = ""
+    pub html: str = ""
+    pub attachments: Vec<Attachment> = []
+    pub headers: Vec<Header> = []
+    pub tags: Vec<Tag> = []
+    /// Ask the provider to send later. Not every provider can.
+    pub send_at: Option<std.time.Timestamp> = .None
+    /// The same key on two sends means the same email. Providers that support it send only one.
+    pub idempotency_key: str = ""
+}
+
+/// `from` and `to` are `ana@example.com` or `Ana <ana@example.com>`.
+pub fn Message.new(from: str, to: str, subject: str) -> Message {
+    Message { from: Address.new(from), to: [Address.new(to)], subject: subject.clone() }
+}
+
+pub fn Message.add_to(move m: Message, to: str) -> Message {
+    m.to.push(Address.new(to))
+    m
+}
+
+pub fn Message.add_cc(move m: Message, cc: str) -> Message {
+    m.cc.push(Address.new(cc))
+    m
+}
+
+pub fn Message.add_bcc(move m: Message, bcc: str) -> Message {
+    m.bcc.push(Address.new(bcc))
+    m
+}
+
+pub fn Message.add_reply_to(move m: Message, reply_to: str) -> Message {
+    m.reply_to.push(Address.new(reply_to))
+    m
+}
+
+pub fn Message.with_text(move m: Message, text: str) -> Message {
+    m.text = text.clone()
+    m
+}
+
+pub fn Message.with_html(move m: Message, html: str) -> Message {
+    m.html = html.clone()
+    m
+}
+
+pub fn Message.attach(move m: Message, move file: Attachment) -> Message {
+    m.attachments.push(file)
+    m
+}
+
+pub fn Message.with_header(move m: Message, name: str, value: str) -> Message {
+    m.headers.push(Header { name: name.clone(), value: value.clone() })
+    m
+}
+
+pub fn Message.with_tag(move m: Message, name: str, value: str) -> Message {
+    m.tags.push(Tag { name: name.clone(), value: value.clone() })
+    m
+}
+
+pub fn Message.with_send_at(move m: Message, at: std.time.Timestamp) -> Message {
+    m.send_at = .Some(at)
+    m
+}
+
+pub fn Message.with_idempotency_key(move m: Message, key: str) -> Message {
+    m.idempotency_key = key.clone()
+    m
+}
+
+/// Every address that gets the message, each once.
+pub fn Message.recipients(m: Message) -> Vec<str> {
+    let out: Vec<str> = []
+    push_emails(mut out, m.to)
+    push_emails(mut out, m.cc)
+    push_emails(mut out, m.bcc)
+    out
+}
+
+priv fn push_emails(mut out: Vec<str>, from: Vec<Address>) {
+    for a in from {
+        if !out.contains(a.email) { out.push(a.email.clone()) }
+    }
+}
+
+/// The two versions of a message's content. `mail.html` makes both from one source.
+@derive(Eq, Show)
+pub struct Body {
+    pub html: str
+    pub text: str
+}
+
+pub fn Message.with_body(move m: Message, body: Body) -> Message {
+    m.html = body.html.clone()
+    m.text = body.text.clone()
+    m
+}

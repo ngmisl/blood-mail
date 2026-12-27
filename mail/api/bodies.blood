@@ -1,0 +1,394 @@
+/// The JSON each provider wants. One function per provider, named after it.
+namespace mail.api
+
+priv fn json(body: (mut std.json.Writer) -> ()) -> str {
+    let w = std.json.Writer.new()
+    w.object({ mut w => body(mut w) })
+    w.finish()
+}
+
+priv fn field(mut w: std.json.Writer, name: str, value: str) {
+    w.key(name)
+    w.str(value)
+}
+
+/// Leaves the field out when there is nothing to say.
+priv fn field_if(mut w: std.json.Writer, name: str, value: str) {
+    if !value.is_empty() { field(mut w, name, value) }
+}
+
+/// How an API spells the keys of an address object.
+@derive(Copy, Eq)
+priv enum Spelling { Lower, Upper, Zoho }
+
+priv fn address(mut w: std.json.Writer, a: mail.Address, s: Spelling) {
+    w.object({ mut w =>
+        field(mut w, match s { .Lower => "email", .Upper => "Email", .Zoho => "address" }, a.email)
+        field_if(mut w, if s is .Upper { "Name" } else { "name" }, a.name)
+    })
+}
+
+/// `[{"email": .., "name": ..}]`
+priv fn objects(mut w: std.json.Writer, key: str, list: Vec<mail.Address>, s: Spelling) {
+    if list.is_empty() { return }
+    w.key(key)
+    w.array({ mut w =>
+        for a in list { address(mut w, a, s) }
+    })
+}
+
+/// `["Ana <ana@example.com>"]`
+priv fn strings(mut w: std.json.Writer, key: str, list: Vec<mail.Address>) {
+    if list.is_empty() { return }
+    w.key(key)
+    w.array({ mut w =>
+        for a in list { w.str(a.display()) }
+    })
+}
+
+/// `"Ana <ana@example.com>, bo@example.com"`
+priv fn joined(mut w: std.json.Writer, key: str, list: Vec<mail.Address>) {
+    field_if(mut w, key, std.text.join([a.display() for a in list], ", "))
+}
+
+priv fn first_reply_to(mut w: std.json.Writer, key: str, m: mail.Message, s: Spelling) {
+    if m.reply_to.is_empty() { return }
+    w.key(key)
+    address(mut w, m.reply_to[0], s)
+}
+
+/// `{"X-Name": "value"}`
+priv fn header_object(mut w: std.json.Writer, key: str, m: mail.Message) {
+    if m.headers.is_empty() { return }
+    w.key(key)
+    w.object({ mut w =>
+        for h in m.headers { field(mut w, h.name, h.value) }
+    })
+}
+
+/// `[{"name": "X-Name", "value": "value"}]`
+priv fn header_list(mut w: std.json.Writer, key: str, name: str, value: str, m: mail.Message) {
+    if m.headers.is_empty() { return }
+    w.key(key)
+    w.array({ mut w =>
+        for h in m.headers {
+            w.object({ mut w =>
+                field(mut w, name, h.name)
+                field(mut w, value, h.value)
+            })
+        }
+    })
+}
+
+/// Labels for APIs whose tags are one word: the value, or the name of a tag without one.
+priv fn tag_words(m: mail.Message) -> Vec<str> { [if t.value.is_empty() { t.name.clone() } else { t.value.clone() } for t in m.tags] }
+
+priv fn tag_array(mut w: std.json.Writer, key: str, m: mail.Message) {
+    if m.tags.is_empty() { return }
+    w.key(key)
+    w.array({ mut w =>
+        for t in tag_words(m) { w.str(t) }
+    })
+}
+
+priv fn first_tag(mut w: std.json.Writer, key: str, m: mail.Message) {
+    if !m.tags.is_empty() { field(mut w, key, tag_words(m)[0]) }
+}
+
+priv fn base64(a: mail.Attachment) -> str { std.enc.base64_str(a.data.view_of(), .Standard) }
+
+/// An array of the attachments that `take` picks, each written by `one`.
+priv fn files(mut w: std.json.Writer, key: str, m: mail.Message, take: mail.Attachment -> bool, one: (mut std.json.Writer, mail.Attachment) -> ()) {
+    let any = false
+    for a in m.attachments {
+        if take(a) { any = true }
+    }
+    if !any { return }
+    w.key(key)
+    w.array({ mut w =>
+        for a in m.attachments {
+            if take(a) { w.object({ mut w => one(mut w, a) }) }
+        }
+    })
+}
+
+priv fn seconds(t: std.time.Timestamp) -> i64 { t.ns / 1_000_000_000 }
+
+priv fn resend_body(m: mail.Message) -> str {
+    json({ mut w =>
+        field(mut w, "from", m.from.display())
+        strings(mut w, "to", m.to)
+        strings(mut w, "cc", m.cc)
+        strings(mut w, "bcc", m.bcc)
+        strings(mut w, "reply_to", m.reply_to)
+        field(mut w, "subject", m.subject)
+        field_if(mut w, "html", m.html)
+        field_if(mut w, "text", m.text)
+        header_object(mut w, "headers", m)
+        files(mut w, "attachments", m, { _ => true }, { mut w, a =>
+            field(mut w, "filename", a.name)
+            field(mut w, "content", base64(a))
+            field(mut w, "content_type", a.content_type)
+            field_if(mut w, "content_id", a.content_id)
+        })
+        if !m.tags.is_empty() {
+            w.key("tags")
+            w.array({ mut w =>
+                for t in m.tags {
+                    w.object({ mut w =>
+                        field(mut w, "name", t.name)
+                        field(mut w, "value", t.value)
+                    })
+                }
+            })
+        }
+        if m.send_at is .Some(at) { field(mut w, "scheduled_at", std.time.format_rfc3339(at)) }
+    })
+}
+
+priv fn postmark_body(m: mail.Message) -> str {
+    json({ mut w =>
+        field(mut w, "From", m.from.display())
+        joined(mut w, "To", m.to)
+        joined(mut w, "Cc", m.cc)
+        joined(mut w, "Bcc", m.bcc)
+        joined(mut w, "ReplyTo", m.reply_to)
+        field(mut w, "Subject", m.subject)
+        field_if(mut w, "HtmlBody", m.html)
+        field_if(mut w, "TextBody", m.text)
+        first_tag(mut w, "Tag", m)
+        header_list(mut w, "Headers", "Name", "Value", m)
+        files(mut w, "Attachments", m, { _ => true }, { mut w, a =>
+            field(mut w, "Name", a.name)
+            field(mut w, "Content", base64(a))
+            field(mut w, "ContentType", a.content_type)
+            if a.is_inline() { field(mut w, "ContentID", "cid:${a.content_id}") }
+        })
+    })
+}
+
+priv fn sendgrid_body(m: mail.Message) -> str {
+    json({ mut w =>
+        w.key("personalizations")
+        w.array({ mut w =>
+            w.object({ mut w =>
+                objects(mut w, "to", m.to, .Lower)
+                objects(mut w, "cc", m.cc, .Lower)
+                objects(mut w, "bcc", m.bcc, .Lower)
+            })
+        })
+        w.key("from")
+        address(mut w, m.from, .Lower)
+        first_reply_to(mut w, "reply_to", m, .Lower)
+        field(mut w, "subject", m.subject)
+        w.key("content")
+        w.array({ mut w =>
+            // SendGrid wants plain text before HTML.
+            for part in [("text/plain", m.text.clone()), ("text/html", m.html.clone())] {
+                if !part.1.is_empty() {
+                    w.object({ mut w =>
+                        field(mut w, "type", part.0)
+                        field(mut w, "value", part.1)
+                    })
+                }
+            }
+        })
+        header_object(mut w, "headers", m)
+        tag_array(mut w, "categories", m)
+        files(mut w, "attachments", m, { _ => true }, { mut w, a => typed_file(mut w, a) })
+        if m.send_at is .Some(at) {
+            w.key("send_at")
+            w.i64(seconds(at))
+        }
+    })
+}
+
+/// The attachment SendGrid and Mailtrap share.
+priv fn typed_file(mut w: std.json.Writer, a: mail.Attachment) {
+    field(mut w, "filename", a.name)
+    field(mut w, "content", base64(a))
+    field(mut w, "type", a.content_type)
+    field(mut w, "disposition", if a.is_inline() { "inline" } else { "attachment" })
+    field_if(mut w, "content_id", a.content_id)
+}
+
+priv fn mailtrap_body(m: mail.Message) -> str {
+    json({ mut w =>
+        w.key("from")
+        address(mut w, m.from, .Lower)
+        objects(mut w, "to", m.to, .Lower)
+        objects(mut w, "cc", m.cc, .Lower)
+        objects(mut w, "bcc", m.bcc, .Lower)
+        first_reply_to(mut w, "reply_to", m, .Lower)
+        field(mut w, "subject", m.subject)
+        field_if(mut w, "html", m.html)
+        field_if(mut w, "text", m.text)
+        header_object(mut w, "headers", m)
+        first_tag(mut w, "category", m)
+        files(mut w, "attachments", m, { _ => true }, { mut w, a => typed_file(mut w, a) })
+    })
+}
+
+priv fn brevo_body(m: mail.Message) -> str {
+    json({ mut w =>
+        w.key("sender")
+        address(mut w, m.from, .Lower)
+        objects(mut w, "to", m.to, .Lower)
+        objects(mut w, "cc", m.cc, .Lower)
+        objects(mut w, "bcc", m.bcc, .Lower)
+        first_reply_to(mut w, "replyTo", m, .Lower)
+        field(mut w, "subject", m.subject)
+        field_if(mut w, "htmlContent", m.html)
+        field_if(mut w, "textContent", m.text)
+        header_object(mut w, "headers", m)
+        tag_array(mut w, "tags", m)
+        files(mut w, "attachment", m, { _ => true }, { mut w, a =>
+            field(mut w, "name", a.name)
+            field(mut w, "content", base64(a))
+        })
+        if m.send_at is .Some(at) { field(mut w, "scheduledAt", std.time.format_rfc3339(at)) }
+    })
+}
+
+priv fn mailersend_body(m: mail.Message) -> str {
+    json({ mut w =>
+        w.key("from")
+        address(mut w, m.from, .Lower)
+        objects(mut w, "to", m.to, .Lower)
+        objects(mut w, "cc", m.cc, .Lower)
+        objects(mut w, "bcc", m.bcc, .Lower)
+        first_reply_to(mut w, "reply_to", m, .Lower)
+        field(mut w, "subject", m.subject)
+        field_if(mut w, "html", m.html)
+        field_if(mut w, "text", m.text)
+        header_list(mut w, "headers", "name", "value", m)
+        tag_array(mut w, "tags", m)
+        files(mut w, "attachments", m, { _ => true }, { mut w, a =>
+            field(mut w, "filename", a.name)
+            field(mut w, "content", base64(a))
+            field(mut w, "disposition", if a.is_inline() { "inline" } else { "attachment" })
+            field_if(mut w, "id", a.content_id)
+        })
+        if m.send_at is .Some(at) {
+            w.key("send_at")
+            w.i64(seconds(at))
+        }
+    })
+}
+
+priv fn mailjet_body(m: mail.Message) -> str {
+    json({ mut w =>
+        w.key("Messages")
+        w.array({ mut w =>
+            w.object({ mut w =>
+                w.key("From")
+                address(mut w, m.from, .Upper)
+                objects(mut w, "To", m.to, .Upper)
+                objects(mut w, "Cc", m.cc, .Upper)
+                objects(mut w, "Bcc", m.bcc, .Upper)
+                first_reply_to(mut w, "ReplyTo", m, .Upper)
+                field(mut w, "Subject", m.subject)
+                field_if(mut w, "HTMLPart", m.html)
+                field_if(mut w, "TextPart", m.text)
+                header_object(mut w, "Headers", m)
+                first_tag(mut w, "CustomCampaign", m)
+                files(mut w, "Attachments", m, { a => !a.is_inline() }, { mut w, a => mailjet_file(mut w, a) })
+                files(mut w, "InlinedAttachments", m, { a => a.is_inline() }, { mut w, a => mailjet_file(mut w, a) })
+            })
+        })
+    })
+}
+
+priv fn mailjet_file(mut w: std.json.Writer, a: mail.Attachment) {
+    field(mut w, "Filename", a.name)
+    field(mut w, "ContentType", a.content_type)
+    field(mut w, "Base64Content", base64(a))
+    field_if(mut w, "ContentID", a.content_id)
+}
+
+priv fn mailpace_body(m: mail.Message) -> str {
+    json({ mut w =>
+        field(mut w, "from", m.from.display())
+        joined(mut w, "to", m.to)
+        joined(mut w, "cc", m.cc)
+        joined(mut w, "bcc", m.bcc)
+        joined(mut w, "replyto", m.reply_to)
+        field(mut w, "subject", m.subject)
+        field_if(mut w, "htmlbody", m.html)
+        field_if(mut w, "textbody", m.text)
+        tag_array(mut w, "tags", m)
+        files(mut w, "attachments", m, { _ => true }, { mut w, a =>
+            field(mut w, "name", a.name)
+            field(mut w, "content", base64(a))
+            field(mut w, "content_type", a.content_type)
+            if a.is_inline() { field(mut w, "cid", "<${a.content_id}>") }
+        })
+    })
+}
+
+priv fn smtp2go_body(m: mail.Message) -> str {
+    json({ mut w =>
+        field(mut w, "sender", m.from.display())
+        strings(mut w, "to", m.to)
+        strings(mut w, "cc", m.cc)
+        strings(mut w, "bcc", m.bcc)
+        field(mut w, "subject", m.subject)
+        field_if(mut w, "html_body", m.html)
+        field_if(mut w, "text_body", m.text)
+        let extra = m.clone()
+        // It has no field for Reply-To: the docs say to use a header.
+        if !m.reply_to.is_empty() { extra.headers.push(mail.Header { name: "Reply-To", value: m.reply_to[0].display() }) }
+        header_list(mut w, "custom_headers", "header", "value", extra)
+        files(mut w, "attachments", m, { a => !a.is_inline() }, { mut w, a => smtp2go_file(mut w, a.name, a) })
+        // Its HTML finds an inline picture by file name, so the content id goes there.
+        files(mut w, "inlines", m, { a => a.is_inline() }, { mut w, a => smtp2go_file(mut w, a.content_id, a) })
+        if m.send_at is .Some(at) {
+            field(mut w, "schedule", std.time.format_civil(std.time.utc(at), "%Y-%m-%d %H:%M:%S +0000"))
+        }
+    })
+}
+
+priv fn smtp2go_file(mut w: std.json.Writer, name: str, a: mail.Attachment) {
+    field(mut w, "filename", name)
+    field(mut w, "mimetype", a.content_type)
+    field(mut w, "fileblob", base64(a))
+}
+
+priv fn zeptomail_body(m: mail.Message) -> str {
+    json({ mut w =>
+        w.key("from")
+        address(mut w, m.from, .Zoho)
+        zoho_recipients(mut w, "to", m.to)
+        zoho_recipients(mut w, "cc", m.cc)
+        zoho_recipients(mut w, "bcc", m.bcc)
+        objects(mut w, "reply_to", m.reply_to, .Zoho)
+        field(mut w, "subject", m.subject)
+        field_if(mut w, "htmlbody", m.html)
+        field_if(mut w, "textbody", m.text)
+        header_object(mut w, "mime_headers", m)
+        files(mut w, "attachments", m, { a => !a.is_inline() }, { mut w, a => zoho_file(mut w, a) })
+        files(mut w, "inline_images", m, { a => a.is_inline() }, { mut w, a =>
+            zoho_file(mut w, a)
+            field(mut w, "cid", a.content_id)
+        })
+    })
+}
+
+priv fn zoho_file(mut w: std.json.Writer, a: mail.Attachment) {
+    field(mut w, "name", a.name)
+    field(mut w, "mime_type", a.content_type)
+    field(mut w, "content", base64(a))
+}
+
+priv fn zoho_recipients(mut w: std.json.Writer, key: str, list: Vec<mail.Address>) {
+    if list.is_empty() { return }
+    w.key(key)
+    w.array({ mut w =>
+        for a in list {
+            w.object({ mut w =>
+                w.key("email_address")
+                address(mut w, a, .Zoho)
+            })
+        }
+    })
+}

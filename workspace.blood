@@ -1,0 +1,6 @@
+Workspace {
+    members: ["mail", "mail/**", "examples"]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+    ]
+}

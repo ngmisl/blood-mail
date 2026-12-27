@@ -1,0 +1,174 @@
+/// Email providers over HTTPS: `provide { mail.api.Api(mail.api.resend(key)) } { .. }`.
+namespace mail.api
+
+@derive(Copy, Eq, Show)
+priv enum Kind {
+    Brevo
+    MailerSend
+    Mailjet
+    MailPace
+    Mailtrap
+    Postmark
+    Resend
+    SendGrid
+    Ses
+    Smtp2go
+    ZeptoMail
+}
+
+/// An account with an email provider. Keys print as `***`.
+@derive(Show)
+pub struct Provider {
+    priv kind: Kind
+    priv key: std.Redacted<str>
+    /// The second half of a login, for providers that have one.
+    priv secret: std.Redacted<str>
+    /// Temporary AWS credentials carry this too.
+    priv session: std.Redacted<str>
+    priv aws_region: str
+    priv base: str
+    priv timeout_ms: u64
+}
+
+priv fn account(kind: Kind, key: str, base: str) -> Provider {
+    Provider {
+        kind,
+        key: std.Redacted.new(key.clone()),
+        secret: std.Redacted.new(""),
+        session: std.Redacted.new(""),
+        aws_region: "",
+        base: base.clone(),
+        timeout_ms: 30_000,
+    }
+}
+
+pub fn brevo(api_key: str) -> Provider { account(.Brevo, api_key, "https://api.brevo.com") }
+
+pub fn mailersend(api_token: str) -> Provider { account(.MailerSend, api_token, "https://api.mailersend.com") }
+
+pub fn mailjet(api_key: str, secret_key: str) -> Provider {
+    let p = account(.Mailjet, api_key, "https://api.mailjet.com")
+    p.secret = std.Redacted.new(secret_key.clone())
+    p
+}
+
+pub fn mailpace(server_token: str) -> Provider { account(.MailPace, server_token, "https://app.mailpace.com") }
+
+/// For bulk mail use `.with_base_url("https://bulk.api.mailtrap.io")`.
+pub fn mailtrap(api_token: str) -> Provider { account(.Mailtrap, api_token, "https://send.api.mailtrap.io") }
+
+pub fn postmark(server_token: str) -> Provider { account(.Postmark, server_token, "https://api.postmarkapp.com") }
+
+pub fn resend(api_key: str) -> Provider { account(.Resend, api_key, "https://api.resend.com") }
+
+/// For an account in the EU use `.with_base_url("https://api.eu.sendgrid.com")`.
+pub fn sendgrid(api_key: str) -> Provider { account(.SendGrid, api_key, "https://api.sendgrid.com") }
+
+/// Amazon SES in `aws_region`, such as `eu-west-1`.
+pub fn ses(aws_region: str, access_key_id: str, secret_access_key: str) -> Provider {
+    let p = account(.Ses, access_key_id, "https://email.$aws_region.amazonaws.com")
+    p.secret = std.Redacted.new(secret_access_key.clone())
+    p.aws_region = aws_region.clone()
+    p
+}
+
+pub fn smtp2go(api_key: str) -> Provider { account(.Smtp2go, api_key, "https://api.smtp2go.com") }
+
+/// For an account in the EU use `.with_base_url("https://api.zeptomail.eu")`.
+pub fn zeptomail(send_mail_token: str) -> Provider { account(.ZeptoMail, send_mail_token, "https://api.zeptomail.com") }
+
+/// The session token of temporary AWS credentials.
+pub fn Provider.with_session_token(move p: Provider, token: str) -> Provider {
+    p.session = std.Redacted.new(token.clone())
+    p
+}
+
+/// Another server for the same API: a region, or a sandbox. No `/` at the end.
+pub fn Provider.with_base_url(move p: Provider, url: str) -> Provider {
+    p.base = url.clone()
+    p
+}
+
+/// The longest one send may take. 30 seconds unless set.
+pub fn Provider.with_timeout_ms(move p: Provider, ms: u64) -> Provider {
+    p.timeout_ms = ms
+    p
+}
+
+/// The name in receipts and errors, such as `resend`.
+pub fn Provider.name(p: Provider) -> str {
+    match p.kind {
+        .Brevo => "brevo"
+        .MailerSend => "mailersend"
+        .Mailjet => "mailjet"
+        .MailPace => "mailpace"
+        .Mailtrap => "mailtrap"
+        .Postmark => "postmark"
+        .Resend => "resend"
+        .SendGrid => "sendgrid"
+        .Ses => "ses"
+        .Smtp2go => "smtp2go"
+        .ZeptoMail => "zeptomail"
+    }
+}
+
+/// What a provider's API can carry.
+@derive(Copy, Eq, Show)
+pub struct Support {
+    /// Most `reply_to` addresses.
+    pub reply_to: u64 = 1
+    pub headers: bool = true
+    /// Most tags.
+    pub tags: u64 = 0
+    pub send_at: bool = false
+    pub inline_images: bool = true
+    /// Sending twice with one `idempotency_key` delivers once.
+    pub idempotency: bool = false
+}
+
+pub fn Provider.support(p: Provider) -> Support {
+    let many = std.u64.MAX
+    match p.kind {
+        .Brevo => Support { tags: many, send_at: true, inline_images: false }
+        .MailerSend => Support { tags: 5, send_at: true }
+        .Mailjet => Support { tags: 1 }
+        .MailPace => Support { headers: false, tags: many }
+        .Mailtrap => Support { tags: 1 }
+        .Postmark => Support { reply_to: many, tags: 1 }
+        .Resend => Support { reply_to: many, tags: many, send_at: true, idempotency: true }
+        .SendGrid => Support { tags: 10, send_at: true }
+        .Ses => Support { reply_to: many, tags: 50 }
+        .Smtp2go => Support { send_at: true }
+        .ZeptoMail => Support { reply_to: many }
+    }
+}
+
+/// Refuses a message this provider would send without part of it.
+pub fn Provider.check(p: Provider, m: mail.Message) fails { mail.Error } {
+    mail.check(m)?
+    let s = p.support()
+    let name = p.name()
+    if m.reply_to.len() > s.reply_to { fail refused("reply_to", "can hold ${s.reply_to} address at $name") }
+    if !m.headers.is_empty() && !s.headers { fail refused("headers", "cannot be sent by $name") }
+    if m.tags.len() > s.tags { fail refused("tags", "can hold ${s.tags} at $name") }
+    if m.send_at.is_some() && !s.send_at { fail refused("send_at", "cannot be done by $name") }
+    if !s.inline_images {
+        for a in m.attachments {
+            if a.is_inline() { fail refused("attachments", "cannot be shown inside the HTML by $name") }
+        }
+    }
+    // These APIs take headers as a JSON object, which can hold a name once.
+    if !(p.kind is .Postmark | .Ses | .Smtp2go | .MailerSend) {
+        for i in 0..m.headers.len() {
+            for j in 0..i {
+                if std.text.eq_ignore_ascii_case(m.headers[i].name, m.headers[j].name) {
+                    fail refused("headers", "cannot repeat ${m.headers[i].name} at $name")
+                }
+            }
+        }
+    }
+}
+
+priv fn refused(field: str, reason: str) -> mail.Error {
+    mail.Error.Invalid { field: field.clone(), reason: reason.clone() }
+}

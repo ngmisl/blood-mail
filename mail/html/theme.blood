@@ -1,0 +1,69 @@
+namespace mail.html
+
+/// Colors are `#rgb` or `#rrggbb`. The `dark_` ones apply in mail apps that support dark mode.
+@derive(Eq, Show)
+pub struct Theme {
+    pub background: str = "#ffffff"
+    pub text: str = "#19191b"
+    pub muted: str = "#66666b"
+    pub surface: str = "#f4f4f2"
+    pub border: str = "#e4e4e1"
+    pub button: str = "#19191b"
+    pub button_text: str = "#ffffff"
+    pub dark_background: str = "#131315"
+    pub dark_text: str = "#ececea"
+    pub dark_muted: str = "#a0a0a5"
+    pub dark_surface: str = "#1d1d20"
+    pub dark_border: str = "#2c2c2f"
+    pub dark_button: str = "#ececea"
+    pub dark_button_text: str = "#19191b"
+    pub font: str = "-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif"
+    /// Widest the content gets, in pixels.
+    pub width: u32 = 560
+    /// Language of the text, for screen readers.
+    pub lang: str = "en"
+}
+
+/// Theme values go into CSS unescaped, so each must look like what it is.
+priv fn check_theme(t: Theme) fails { mail.Error } {
+    let colors = [
+        t.background.clone(),
+        t.text.clone(),
+        t.muted.clone(),
+        t.surface.clone(),
+        t.border.clone(),
+        t.button.clone(),
+        t.button_text.clone(),
+        t.dark_background.clone(),
+        t.dark_text.clone(),
+        t.dark_muted.clone(),
+        t.dark_surface.clone(),
+        t.dark_border.clone(),
+        t.dark_button.clone(),
+        t.dark_button_text.clone(),
+    ]
+    for c in colors {
+        if !is_hex_color(c) { fail bad("theme", "has a color that is not #rgb or #rrggbb: $c") }
+    }
+    for i in 0..t.font.len() {
+        let c = t.font.byte(i)
+        if !(std.text.is_ascii_alnum(c) || c == ' ' || c == ',' || c == '-' || c == '\'') {
+            fail bad("theme", "has a font with something other than letters, digits, spaces, commas, - and '")
+        }
+    }
+    for i in 0..t.lang.len() {
+        if !(std.text.is_ascii_alnum(t.lang.byte(i)) || t.lang.byte(i) == '-') { fail bad("theme", "has a bad language code") }
+    }
+}
+
+priv fn is_hex_color(c: str) -> bool {
+    if (c.len() != 4 && c.len() != 7) || c.byte(0) != '#' { return false }
+    for i in 1..c.len() {
+        if !std.text.is_ascii_hexdigit(c.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn bad(field: str, reason: str) -> mail.Error {
+    mail.Error.Invalid { field: field.clone(), reason: reason.clone() }
+}

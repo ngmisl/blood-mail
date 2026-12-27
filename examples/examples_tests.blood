@@ -1,0 +1,19 @@
+namespace examples
+
+test "welcome goes out" {
+    provide {
+        mail.Mailer.Memory,
+        mail.Mailer.Retry(mail.RetryPolicy { attempts: 2 }),
+        std.sys.Clock.Fixed,
+    } {
+        let message = mail.Message.new("Acme <hi@acme.com>", "ana@example.com", "Welcome").with_body(welcome("Ana & Bo")?)
+        let receipt = mail.Mailer.send(message)?
+        assert receipt.provider == "memory"
+        let sent = mail.Outbox.sent()
+        assert sent.len() == 1
+        assert sent[0].html.contains("Ana &amp; Bo")
+        assert sent[0].text.contains("Ana & Bo")
+    }
+}
+
+test "fills an invoice" { assert invoice("7", "<b>")?.html == "<h1>Invoice 7</h1><p>Total: <b>&lt;b&gt;</b></p>" }
